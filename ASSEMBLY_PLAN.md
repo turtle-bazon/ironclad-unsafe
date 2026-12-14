@@ -4559,3 +4559,38 @@ their add/adc/adc carry chains, about three dependent operations per
 product per accumulator.  The step that worked for P-256 is the row
 form with two independent carry chains (MULX + ADCX + ADOX, no
 three-word accumulator); that is the next step for Goldilocks and P-521.
+
+## SBCL 2.6.11: Poly1305 VOP register-allocation incompatibility
+
+On SBCL 2.6.11 (via Roswell sbcl-bin/2.6.11) the library built but
+twelve tests failed with memory faults at small addresses (0x2, 0x3,
+0x5): :POLY1305, :CHACHA-POLY, :XCHACHA-POLY, :ETM, :HPKE and their
+incremental/stream variants.  Everything else passed.
+
+The Poly1305 VOP declared its two loop temporaries with
+`:from (:argument 2)` and `:from (:argument 4)`.  In SBCL's VOP
+lifetime model :FROM on a temporary sets its *birth phase*, and
+argument TNs are modeled as dying at their own argument phases, so
+DATA-PTR and BLOCKS-LEFT do not interfere with ACC or RVEC -- even
+though the generator dereferences both throughout the loop.  SBCL
+<= 2.6.9 happened to pack the temporaries only into their :TARGET
+arguments' registers.  The 2.6.10/2.6.11 packer ("loop-weighted
+moves") packed BLOCKS-LEFT into ACC's register instead:
+
+    MOV R9, [RBP-8]     ; ACC
+    MOV R8, [RBP-16]    ; DATA
+    MOV R9, RBX         ; BLOCKS-LEFT overwrites ACC
+    MOV R10D, [R9+1]    ; dereferences the block count
+
+Making the temporaries plain (born at :LOAD) is not an option: it
+exhausts the unsigned-register file at the VOP entry ("unable to
+pack a Load-TN ... for the fourth argument").
+
+The fix declares ACC and RVEC live until :SAVE (`:to :save`), so
+they interfere with the late-born temporaries, which keep their
+:TARGET sharing with DATA and NBLOCKS.  Verified: forced rebuild
+and the full suite pass on SBCL 2.6.7, 2.6.9 and 2.6.11 (690 tests),
+and the 2.6.11 disassembly now keeps ACC and BLOCKS-LEFT in distinct
+registers (RBX and R9).  The only other :FROM (:ARGUMENT N) uses in
+the tree are the fast-blake2s results, whose generator copies its
+arguments into the results first, so they are not affected.

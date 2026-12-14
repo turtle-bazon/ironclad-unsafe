@@ -11894,8 +11894,8 @@ into O0..O7."
 (define-vop (poly1305-blocks-64)
   (:translate ironclad-unsafe::poly1305-blocks64-asm)
   (:policy :fast-safe)
-  (:args (acc :scs (descriptor-reg))
-         (rvec :scs (descriptor-reg))
+  (:args (acc :scs (descriptor-reg) :to :save)
+         (rvec :scs (descriptor-reg) :to :save)
          (data :scs (descriptor-reg) :target data-ptr)
          (offset :scs (unsigned-reg))
          (nblocks :scs (unsigned-reg) :target blocks-left))
@@ -11908,6 +11908,17 @@ into O0..O7."
   ;; TN: the register allocator may keep a caller value that is live
   ;; after the VOP in the argument's register (SBCL 2.6.9 does, and the
   ;; caller then saw zero blocks processed).
+  ;;
+  ;; ACC and RVEC are dereferenced throughout the loop, so their
+  ;; argument TNs are declared live until :SAVE.  Without that,
+  ;; SBCL models them as dead at their argument phases, and the
+  ;; late-born DATA-PTR/BLOCKS-LEFT temporaries (:FROM sets the
+  ;; birth phase) may reuse their registers: SBCL <= 2.6.9 packed
+  ;; the temporaries only with their :TARGET arguments, but the
+  ;; 2.6.10/2.6.11 packer packed BLOCKS-LEFT into ACC's register
+  ;; and dereferenced the block count as a pointer.  The
+  ;; temporaries cannot simply be born at :LOAD either: that
+  ;; exhausts the unsigned-register file at the VOP entry.
   (:temporary (:sc descriptor-reg :from (:argument 2)) data-ptr)
   (:temporary (:sc unsigned-reg :from (:argument 4)) blocks-left)
   (:temporary (:sc unsigned-reg :offset rax-offset) rax-tmp)
