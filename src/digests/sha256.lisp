@@ -177,14 +177,11 @@
    so it can be handed over without any shuffling or copying.  BLOCK holds
    the 64 message words as (unsigned-byte 32) values in big-endian order.
 
-   Runtime vendor dispatch: SHA256RNDS2 has different encodings on Intel
-   and AMD.  Both VOPs are compiled in; the runtime vendor selects the
-   right one.  This makes the .fasl portable across vendors."
+   SHA256RNDS2 uses the NP 0F 38 CB /r encoding (no 66 prefix, no
+   immediate) on both Intel and AMD CPUs."
   (declare (type sha256-regs regs)
            (type (simple-array (unsigned-byte 32) (64)) block))
-  (if (amd-cpu-p)
-      (sha256ni-compress-block-amd regs block +sha256-round-constants+)
-      (sha256ni-compress-block regs block +sha256-round-constants+))
+  (sha256ni-compress-block regs block +sha256-round-constants+)
   regs)
 
 (defun sha256-compress-word-block (regs block)
