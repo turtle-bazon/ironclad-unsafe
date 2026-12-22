@@ -36,18 +36,8 @@
   #+(and win32 sbcl)
   (sb-win32:crypt-gen-random num-bytes)
 
-  #+(and os-windows ccl)
-  (multiple-value-bind (buff buffp)
-      (ccl:make-heap-ivector num-bytes '(unsigned-byte 8))
-    (when (zerop (ccl:external-call "SystemFunction036"
-                                    :address buffp
-                                    :unsigned-long num-bytes
-                                    :boolean))
-      (error 'ironclad-unsafe-error :format-control "RtlGenRandom failed"))
-    (let ((copy (copy-seq buff)))
-      (ccl:dispose-heap-ivector buff)
-      (ccl:dispose-heap-ivector buffp)
-      copy))
+  #+(or (and ccl windows) (and ecl windows dffi))
+  (%windows-os-random-bytes num-bytes)
 
   #+(and os-windows allegro)
   (let ((buff (make-array num-bytes :element-type '(unsigned-byte 8))))
@@ -64,7 +54,8 @@
 
   #-(or unix
         (and win32 sbcl)
-        (and os-windows ccl)
+        (and ccl windows)
+        (and ecl windows dffi)
         (and os-windows allegro)
         (and mswindows lispworks))
   (error 'ironclad-unsafe-error

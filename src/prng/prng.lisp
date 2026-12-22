@@ -62,6 +62,40 @@ replacement for COMMON-LISP:RANDOM."
 
 #+(and mswindows lispworks)(fli:define-foreign-function (rtl-gen-random "SystemFunction036") ((buff :pointer) (num-bytes (:unsigned :long))) :result-type :boolean)
 
+#+(and ccl windows)
+(defun %windows-os-random-bytes (num-bytes)
+  (multiple-value-bind (buff buffp)
+      (ccl:make-heap-ivector num-bytes '(unsigned-byte 8))
+    (unwind-protect
+         (progn
+           (when (zerop (ccl:external-call "SystemFunction036"
+                                           :address buffp
+                                           :unsigned-long num-bytes
+                                           :boolean))
+             (error 'ironclad-unsafe-error :format-control "RtlGenRandom failed"))
+           (copy-seq buff))
+      (ccl:dispose-heap-ivector buff))))
+
+#+(and ecl windows dffi)
+(ffi:def-function ("SystemFunction036" %rtl-gen-random)
+    ((buffer :pointer-void) (num-bytes :unsigned-long))
+  :returning :unsigned-byte
+  :module "advapi32"
+  :call #+win64 :default #-win64 :stdcall)
+
+#+(and ecl windows dffi)
+(defun %windows-os-random-bytes (num-bytes)
+  (let ((buffer (si:allocate-foreign-data :unsigned-byte num-bytes)))
+    (unwind-protect
+         (progn
+           (when (zerop (%rtl-gen-random buffer num-bytes))
+             (error 'ironclad-unsafe-error :format-control "RtlGenRandom failed"))
+           (let ((result (make-array num-bytes :element-type '(unsigned-byte 8))))
+             (dotimes (i num-bytes result)
+               (setf (aref result i)
+                     (si::foreign-data-ref-elt buffer i :unsigned-byte)))))
+      (ffi:free-foreign-object buffer))))
+
 (defun os-random-seed (source num-bytes)
   #+unix(let ((path (cond
                       ((eq source :random) #P"/dev/random")
@@ -72,14 +106,8 @@ replacement for COMMON-LISP:RANDOM."
             (assert (>= (read-sequence seq seed-file) num-bytes))
             seq))
   #+(and win32 sbcl)(sb-win32:crypt-gen-random num-bytes)
-  #+(and os-windows ccl) (multiple-value-bind (buff buffp)
-                             (ccl:make-heap-ivector num-bytes '(unsigned-byte 8))
-                           (when (= (ccl:external-call "SystemFunction036" :address buffp :unsigned-long num-bytes :boolean) 0)
-                             (error 'ironclad-unsafe-error :format-control "RtlGenRandom failed"))
-                           (let ((copy (copy-seq buff)))
-                             (ccl:dispose-heap-ivector buff)
-                             (ccl:dispose-heap-ivector buffp)
-                             copy))
+  #+(or (and ccl windows) (and ecl windows dffi))
+  (%windows-os-random-bytes num-bytes)
   #+(and os-windows allegro) (let ((buff (make-array num-bytes :element-type '(unsigned-byte 8))))
                                (when (= (rtl-gen-random buff num-bytes) 0)
                                  (error 'ironclad-unsafe-error :format-control "RtlGenRandom failed"))
@@ -87,7 +115,9 @@ replacement for COMMON-LISP:RANDOM."
   #+(and mswindows lispworks)(let ((buff (sys:in-static-area (make-array num-bytes :element-type '(unsigned-byte 8)))))
                                 (unless (fli:with-dynamic-lisp-array-pointer (buff buff) (rtl-gen-random buff num-bytes)) (error 'ironclad-unsafe-error :format-control "RtlGenRandom failed"))
                                 (copy-seq buff))
-  #-(or unix (and win32 sbcl) (and os-windows ccl) (and os-windows allegro) (and mswindows lispworks))(error 'ironclad-unsafe-error :format-control "OS-RANDOM-SEED is not supported on your platform."))
+  #-(or unix (and win32 sbcl) (and ccl windows) (and ecl windows dffi)
+        (and os-windows allegro) (and mswindows lispworks))
+  (error 'ironclad-unsafe-error :format-control "OS-RANDOM-SEED is not supported on your platform."))
 
 (defun read-seed (path &optional (prng *prng*))
   "Reseed PRNG from PATH.  If PATH doesn't
