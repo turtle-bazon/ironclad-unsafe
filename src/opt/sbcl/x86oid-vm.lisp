@@ -5889,6 +5889,7 @@
       (inst movdqu x0 (buffer-mem in start-in))
       (inst movdqu (buffer-mem out start-out) x0))))
 
+#+(and sbcl (or x86 x86-64) ironclad-unsafe-assembly)
 (define-vop (swap32)
   (:translate ironclad-unsafe::swap32)
   (:policy :fast-safe)
@@ -5912,6 +5913,7 @@
     (move r n)
     (inst bswap r)))
 
+#+(and sbcl (or x86 x86-64) ironclad-unsafe-assembly)
 (define-vop (inc-counter-block)
   (:translate ironclad-unsafe::inc-counter-block)
   (:policy :fast-safe)
@@ -6677,6 +6679,7 @@
 ;;; N0 = -M^-1 mod 2^64 comes in as an untagged word; TMP has 2N+1
 ;;; limbs (the top one holds the final overflow).
 
+#+x86-64
 (defmacro define-mont-mul-vop (vop-name fun-name n)
   "Define a CIOS Montgomery multiply VOP for N 64-bit limbs."
   (let ((tmp-size (1+ (* 2 n))))
@@ -6789,9 +6792,8 @@
              (emit-label done)))))))
 
 #+x86-64
-#+x86-64
-#+x86-64
 (define-mont-mul-vop mont-mul-6 ironclad-unsafe::mont-mul-6-asm 6)
+#+x86-64
 (define-mont-mul-vop mont-mul-9 ironclad-unsafe::mont-mul-9-asm 9)
 #+x86-64
 (define-mont-mul-vop mont-mul-16 ironclad-unsafe::mont-mul-16-asm 16)
@@ -6808,6 +6810,7 @@
 ;;; 128 bits, so the accumulator is three words (LO, HI, ACC): LO and HI
 ;;; are the current column's low words, ACC collects the overflow of HI.
 ;;; After the columns the existing SOS reduction is used unchanged.
+#+x86-64
 (defmacro define-mont-sqr-vop (vop-name fun-name n)
   (let ((tmp-size (1+ (* 2 n))))
     `(define-vop (,vop-name)
@@ -6943,6 +6946,7 @@
 ;;; window, so each limb is loaded and stored about once per outer step.
 ;;; Same inputs, same mathematical result; selected by MONT-MUL-LIMBS.
 
+#+x86-64
 (defmacro define-mont-mul-cios-vop (vop-name fun-name n)
   (let ((tmp-size (+ n 2)))
     `(define-vop (,vop-name)
@@ -7071,6 +7075,7 @@
 ;;; halves while ADOX carries the high halves.  The reduction is only
 ;;; N products, so it keeps the serial form.
 
+#+x86-64
 (defmacro define-mont-mul-cios-mulx-vop (vop-name fun-name n)
   (let ((tmp-size (+ n 2)))
     `(define-vop (,vop-name)
@@ -7188,6 +7193,7 @@
 ;;; Fixed-modulus add/sub VOPs for the P-521 limb field (9 x 64-bit).
 ;;; R := (A + B) mod P resp. (A - B) mod P, fully unrolled.
 
+#+x86-64
 (defmacro define-fe-addsub-vop (vop-name fun-name n prime-limbs op)
   "Define an add (:add) or subtract (:sub) VOP for N limbs."
   (let ((pw (coerce prime-limbs 'vector)))
@@ -9430,6 +9436,7 @@ into O0..O7."
                         `(inst xor tmp (ea (+ disp (* 8 ,i)) regs))
                         `(inst mov (ea (+ disp (* 8 ,i)) regs) tmp))))))
 
+#+x86-64
 (defmacro whirlpool-vop-body ()
   (cons 'progn (whirlpool-vop-forms)))
 
@@ -11559,6 +11566,7 @@ into O0..O7."
                  `(inst xor :dword t0 (ea (+ disp (* 4 (+ 8 ,(+ j 4)))) buf))
                  `(inst mov :dword (ea (+ disp (* 4 (+ 76 ,j))) buf) t0))))))
 
+#+x86-64
 (defmacro sm3-schedule-body ()
   (cons 'progn (sm3-schedule-forms)))
 
