@@ -6,8 +6,8 @@ on:
     branches: [master]
 
 jobs:
-  test:
-    name: ${{matrix.lisp}} on ${{matrix.os}}
+  linux:
+    name: Linux (${{ matrix.lisp }})
     strategy:
       matrix:
         # NOTE: implementations are intentionally unpinned so CI tracks
