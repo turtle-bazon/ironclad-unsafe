@@ -192,39 +192,77 @@
 ;;; constant indices and constant zetas lets the compiler keep both halves
 ;;; of a butterfly in registers and schedule independent butterflies
 ;;; together; the loop form measured 3800 ns per transform against 1600 ns
-;;; for this one (2.4x), and the inverse 2400 -> 1800 ns.
+;;; for this one (2.4x), and the inverse 2400 -> 1800 ns.  The expansion is
+;;; emitted as small top-level stage functions so SBCL's optimizer finishes
+;;; in a few seconds instead of tens of seconds, with the same machine code
+;;; inside each stage.
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun ml-dsa-zeta-at (k)
     (aref +ml-dsa-zetas+ k)))
 
-(defmacro unrolled-ml-dsa-ntt (r)
-  (let ((forms '()) (k 0))
-    (loop for len = 128 then (ash len -1)
-          while (> len 0)
-          do (loop for start from 0 below 256 by (* 2 len)
-                   do (let ((z (ml-dsa-zeta-at (incf k))))
-                        (loop for j from start below (+ start len)
-                              do (push `(let* ((tt (ml-dsa-fqmul ,z (aref ,r ,(+ j len)))))
-                                          (setf (aref ,r ,(+ j len)) (- (aref ,r ,j) tt)
-                                                (aref ,r ,j) (+ (aref ,r ,j) tt)))
-                                       forms)))))
-    `(progn ,@(nreverse forms))))
+(defmacro define-ml-dsa-unrolled-stages (chunk-size)
+  (labels ((emit-defuns (prefix forms)
+             (loop for start from 0 below (length forms) by chunk-size
+                   for i from 0
+                   for chunk = (subseq forms start (min (+ start chunk-size)
+                                                        (length forms)))
+                   collect `(defun ,(intern (format nil "~A-~D" prefix i))
+                                (r)
+                              (declare (type ml-dsa-poly r)
+                                       (optimize (speed 3) (safety 0)
+                                                 (space 0) (debug 0)))
+                              ,@chunk)))
+           (emit-calls (prefix forms)
+             (loop for start from 0 below (length forms) by chunk-size
+                   for i from 0
+                   collect `(,(intern (format nil "~A-~D" prefix i)) r))))
+    (let ((ntt-forms '()) (k 0)
+          (invntt-forms '()) (ik 256)
+          (scale-forms '()))
+      (loop for len = 128 then (ash len -1)
+            while (> len 0)
+            do (loop for start from 0 below 256 by (* 2 len)
+                     do (let ((z (ml-dsa-zeta-at (incf k))))
+                          (loop for j from start below (+ start len)
+                                do (push `(let* ((tt (ml-dsa-fqmul ,z (aref r ,(+ j len)))))
+                                            (setf (aref r ,(+ j len)) (- (aref r ,j) tt)
+                                                  (aref r ,j) (+ (aref r ,j) tt)))
+                                         ntt-forms)))))
+      (loop for len = 1 then (ash len 1)
+            while (< len 256)
+            do (loop for start from 0 below 256 by (* 2 len)
+                     do (let ((z (- (ml-dsa-zeta-at (decf ik)))))
+                          (loop for j from start below (+ start len)
+                                do (push `(let ((tt (aref r ,j)))
+                                            (setf (aref r ,j) (+ tt (aref r ,(+ j len)))
+                                                  (aref r ,(+ j len))
+                                                  (ml-dsa-fqmul ,z (- tt (aref r ,(+ j len))))))
+                                         invntt-forms)))))
+      (loop for j below 256
+            do (push `(setf (aref r ,j)
+                            (ml-dsa-fqmul (aref r ,j) +ml-dsa-invntt-f+))
+                     scale-forms))
+      (setf ntt-forms (nreverse ntt-forms)
+            invntt-forms (nreverse invntt-forms)
+            scale-forms (nreverse scale-forms))
+      `(progn
+         ,@(emit-defuns "%ML-DSA-NTT-STAGE" ntt-forms)
+         ,@(emit-defuns "%ML-DSA-INVNTT-STAGE" invntt-forms)
+         ,@(emit-defuns "%ML-DSA-INVNTT-SCALE-STAGE" scale-forms)
+         (defun ml-dsa-ntt-unrolled (r)
+           (declare (type ml-dsa-poly r)
+                    (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+           ,@(emit-calls "%ML-DSA-NTT-STAGE" ntt-forms)
+           (values))
+         (defun ml-dsa-invntt-unrolled (r)
+           (declare (type ml-dsa-poly r)
+                    (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+           ,@(emit-calls "%ML-DSA-INVNTT-STAGE" invntt-forms)
+           ,@(emit-calls "%ML-DSA-INVNTT-SCALE-STAGE" scale-forms)
+           (values))))))
 
-(defmacro unrolled-ml-dsa-invntt (r f)
-  (let ((forms '()) (k 256))
-    (loop for len = 1 then (ash len 1)
-          while (< len 256)
-          do (loop for start from 0 below 256 by (* 2 len)
-                   do (let ((z (- (ml-dsa-zeta-at (decf k)))))
-                        (loop for j from start below (+ start len)
-                              do (push `(let ((tt (aref ,r ,j)))
-                                          (setf (aref ,r ,j) (+ tt (aref ,r ,(+ j len)))
-                                                (aref ,r ,(+ j len))
-                                                (ml-dsa-fqmul ,z (- tt (aref ,r ,(+ j len))))))
-                                       forms)))))
-    `(progn ,@(nreverse forms)
-            ,@(loop for j below 256
-                    collect `(setf (aref ,r ,j) (ml-dsa-fqmul (aref ,r ,j) ,f))))))
+#-(or allegro clisp)
+(define-ml-dsa-unrolled-stages 64)
 
 (defun ml-dsa-ntt (r)
   "In-place forward NTT.  No modular reduction after adds/subs.
@@ -244,7 +282,7 @@ so it uses the loop form (about 2.4x slower) instead."
                                    (setf (aref r (+ j len)) (- (aref r j) tt)
                                          (aref r j) (+ (aref r j) tt))))))))
   #-(or allegro clisp)
-  (unrolled-ml-dsa-ntt r)
+  (ml-dsa-ntt-unrolled r)
   (values))
 
 (defun ml-dsa-invntt-tomont (r)
@@ -268,7 +306,7 @@ the loop form; see ML-DSA-NTT."
     (dotimes (j 256)
       (setf (aref r j) (ml-dsa-fqmul (aref r j) f))))
   #-(or allegro clisp)
-  (unrolled-ml-dsa-invntt r +ml-dsa-invntt-f+)
+  (ml-dsa-invntt-unrolled r)
   (values))
 
 (defun ml-dsa-pointwise-montgomery (r a b)
