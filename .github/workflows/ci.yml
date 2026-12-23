@@ -78,11 +78,11 @@ jobs:
       matrix:
         include:
           - lisp: sbcl
-            msys_packages: curl
+            msys_packages: make curl
           - lisp: ccl
-            msys_packages: curl
+            msys_packages: make curl
           - lisp: ecl
-            msys_packages: curl mingw-w64-x86_64-gcc mingw-w64-x86_64-gmp mingw-w64-x86_64-libffi
+            msys_packages: make curl mingw-w64-x86_64-gcc mingw-w64-x86_64-gmp mingw-w64-x86_64-libffi
     steps:
       # Keep Windows checkouts LF so MSYS2 and Lisp sources see the same files
       # as on the other platforms.
