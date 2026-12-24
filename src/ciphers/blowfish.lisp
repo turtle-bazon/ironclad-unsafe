@@ -202,6 +202,175 @@
 (deftype blowfish-s-boxes () '(simple-array (unsigned-byte 32) (1024)))
 )
 
+;;; ECL's generic Lisp arithmetic and per-round S-box access make
+;;; Blowfish and bcrypt key setup very slow.  Run the block function and
+;;; key expansion in C-inline code on ECL.
+#+(and ecl (not ecl-bytecmp))
+(ffi:clines "
+#ifndef IRONCLAD_BLOWFISH_NATIVE
+#define IRONCLAD_BLOWFISH_NATIVE
+static uint32_t
+ironclad_bf_load_be(const uint8_t *p)
+{
+  return ((uint32_t) p[0] << 24)
+       | ((uint32_t) p[1] << 16)
+       | ((uint32_t) p[2] << 8)
+       | (uint32_t) p[3];
+}
+static void
+ironclad_bf_store_be(uint8_t *p, uint32_t v)
+{
+  p[0] = (uint8_t) (v >> 24);
+  p[1] = (uint8_t) (v >> 16);
+  p[2] = (uint8_t) (v >> 8);
+  p[3] = (uint8_t) v;
+}
+static uint32_t
+ironclad_bf_f(uint32_t x, const uint32_t *s)
+{
+  uint32_t d = x >> 24;
+  uint32_t c = (x >> 16) & 0xff;
+  uint32_t b = (x >> 8) & 0xff;
+  uint32_t a = x & 0xff;
+  return s[768 + a] + (s[512 + b] ^ (s[256 + c] + s[d]));
+}
+static void
+ironclad_bf_encrypt(const uint32_t *p, const uint32_t *s,
+                    const uint8_t *in, size_t in_start,
+                    uint8_t *out, size_t out_start)
+{
+  uint32_t l = ironclad_bf_load_be(in + in_start);
+  uint32_t r = ironclad_bf_load_be(in + in_start + 4);
+  int i;
+  for (i = 0; i < 16; i++)
+    {
+      if ((i & 1) == 0)
+        {
+          l ^= p[i];
+          r ^= ironclad_bf_f(l, s);
+        }
+      else
+        {
+          r ^= p[i];
+          l ^= ironclad_bf_f(r, s);
+        }
+    }
+  l ^= p[16];
+  r ^= p[17];
+  ironclad_bf_store_be(out + out_start, r);
+  ironclad_bf_store_be(out + out_start + 4, l);
+}
+static void
+ironclad_bf_decrypt(const uint32_t *p, const uint32_t *s,
+                    const uint8_t *in, size_t in_start,
+                    uint8_t *out, size_t out_start)
+{
+  uint32_t l = ironclad_bf_load_be(in + in_start);
+  uint32_t r = ironclad_bf_load_be(in + in_start + 4);
+  int i;
+  for (i = 17; i > 1; i--)
+    {
+      if ((i & 1) == 1)
+        {
+          l ^= p[i];
+          r ^= ironclad_bf_f(l, s);
+        }
+      else
+        {
+          r ^= p[i];
+          l ^= ironclad_bf_f(r, s);
+        }
+    }
+  l ^= p[1];
+  r ^= p[0];
+  ironclad_bf_store_be(out + out_start, r);
+  ironclad_bf_store_be(out + out_start + 4, l);
+}
+static void
+ironclad_bf_mix(const uint8_t *key, size_t keylen, uint32_t *p)
+{
+  size_t i, k, j = 0;
+  uint32_t w;
+  for (i = 0; i < 18; i++)
+    {
+      w = 0;
+      for (k = 0; k < 4; k++)
+        {
+          w = (w << 8) | (uint32_t) key[j];
+          j++;
+          if (j >= keylen)
+            j = 0;
+        }
+      p[i] ^= w;
+    }
+}
+static void
+ironclad_bf_initialize(const uint8_t *key, size_t keylen,
+                       uint32_t *p, uint32_t *s)
+{
+  uint8_t data[8];
+  size_t i;
+  int box;
+  ironclad_bf_mix(key, keylen, p);
+  for (i = 0; i < 8; i++)
+    data[i] = 0;
+  for (i = 0; i < 18; i += 2)
+    {
+      ironclad_bf_encrypt(p, s, data, 0, data, 0);
+      p[i] = ironclad_bf_load_be(data);
+      p[i + 1] = ironclad_bf_load_be(data + 4);
+    }
+  for (box = 0; box < 4; box++)
+    {
+      for (i = 0; i < 256; i += 2)
+        {
+          ironclad_bf_encrypt(p, s, data, 0, data, 0);
+          s[box * 256 + i] = ironclad_bf_load_be(data);
+          s[box * 256 + i + 1] = ironclad_bf_load_be(data + 4);
+        }
+    }
+}
+#endif
+")
+
+#+(and ecl (not ecl-bytecmp))
+(defun blowfish-encrypt-block-native (p-array s-boxes plaintext plaintext-start
+                                      ciphertext ciphertext-start)
+  (ffi:c-inline (p-array s-boxes plaintext plaintext-start ciphertext ciphertext-start)
+                (t t t :unsigned-int t :unsigned-int)
+                :void
+                "ironclad_bf_encrypt((#0)->array.self.b32, (#1)->array.self.b32, (#2)->array.self.b8, (size_t) #3, (#4)->array.self.b8, (size_t) #5);"
+                :side-effects t)
+  (values))
+
+#+(and ecl (not ecl-bytecmp))
+(defun blowfish-decrypt-block-native (p-array s-boxes ciphertext ciphertext-start
+                                      plaintext plaintext-start)
+  (ffi:c-inline (p-array s-boxes ciphertext ciphertext-start plaintext plaintext-start)
+                (t t t :unsigned-int t :unsigned-int)
+                :void
+                "ironclad_bf_decrypt((#0)->array.self.b32, (#1)->array.self.b32, (#2)->array.self.b8, (size_t) #3, (#4)->array.self.b8, (size_t) #5);"
+                :side-effects t)
+  (values))
+
+#+(and ecl (not ecl-bytecmp))
+(defun blowfish-mix-native (key p-array)
+  (ffi:c-inline (key p-array)
+                (t t)
+                :void
+                "ironclad_bf_mix((#0)->array.self.b8, (size_t) (#0)->array.dim, (#1)->array.self.b32);"
+                :side-effects t)
+  (values))
+
+#+(and ecl (not ecl-bytecmp))
+(defun blowfish-initialize-native (key p-array s-boxes)
+  (ffi:c-inline (key p-array s-boxes)
+                (t t t)
+                :void
+                "ironclad_bf_initialize((#0)->array.self.b8, (size_t) (#0)->array.dim, (#1)->array.self.b32, (#2)->array.self.b32);"
+                :side-effects t)
+  (values))
+
 (defclass blowfish (cipher 8-byte-block-mixin)
   ((p-array :accessor p-array :type blowfish-p-array)
    (s-boxes :accessor s-boxes :type blowfish-s-boxes)))
@@ -230,6 +399,12 @@
                  plaintext-start ciphertext-start))
   (declare (type blowfish-p-array p-array))
   (declare (type blowfish-s-boxes s-boxes))
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (blowfish-encrypt-block-native p-array s-boxes plaintext plaintext-start
+                                   ciphertext ciphertext-start)
+    (values))
+  #-(and ecl (not ecl-bytecmp))
   (with-words ((left right) plaintext plaintext-start)
     #.(loop for i from 0 below 16
             if (evenp i)
@@ -247,20 +422,26 @@
   (declare (type (simple-array (unsigned-byte 8) (*)) key))
   (declare (type blowfish-p-array p-array))
   (declare (type blowfish-s-boxes s-boxes))
-  (mix-p-array key p-array)
-  (let ((data (make-array 8 :element-type '(unsigned-byte 8) :initial-element 0)))
-    (declare (type (simple-array (unsigned-byte 8) (8)) data))
-    (do ((i 0 (+ i 2)))
-        ((= i (+ +blowfish-n-rounds+ 2)))
-      (blowfish-encrypt-block* p-array s-boxes data 0 data 0)
-      (setf (aref p-array i) (ub32ref/be data 0)
-            (aref p-array (1+ i)) (ub32ref/be data 4)))
-    (dotimes (i 4)
-      (do ((j 0 (+ j 2)))
-          ((= j 256))
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (blowfish-initialize-native key p-array s-boxes)
+    (values))
+  #-(and ecl (not ecl-bytecmp))
+  (progn
+    (mix-p-array key p-array)
+    (let ((data (make-array 8 :element-type '(unsigned-byte 8) :initial-element 0)))
+      (declare (type (simple-array (unsigned-byte 8) (8)) data))
+      (do ((i 0 (+ i 2)))
+          ((= i (+ +blowfish-n-rounds+ 2)))
         (blowfish-encrypt-block* p-array s-boxes data 0 data 0)
-        (setf (s-box s-boxes i j) (ub32ref/be data 0)
-              (s-box s-boxes i (1+ j)) (ub32ref/be data 4))))))
+        (setf (aref p-array i) (ub32ref/be data 0)
+              (aref p-array (1+ i)) (ub32ref/be data 4)))
+      (dotimes (i 4)
+        (do ((j 0 (+ j 2)))
+            ((= j 256))
+          (blowfish-encrypt-block* p-array s-boxes data 0 data 0)
+          (setf (s-box s-boxes i j) (ub32ref/be data 0)
+                (s-box s-boxes i (1+ j)) (ub32ref/be data 4)))))))
 
 (declaim (notinline blowfish-encrypt-block*))
 
@@ -283,6 +464,12 @@
                  ciphertext-start plaintext-start))
   (declare (type blowfish-p-array p-array))
   (declare (type blowfish-s-boxes s-boxes))
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (blowfish-decrypt-block-native p-array s-boxes ciphertext ciphertext-start
+                                   plaintext plaintext-start)
+    (values))
+  #-(and ecl (not ecl-bytecmp))
   (with-words ((left right) ciphertext ciphertext-start)
     #.(loop for i from 17 above 1
             if (oddp i)
@@ -306,6 +493,11 @@
 (defun mix-p-array (key p-array)
   (declare (type (simple-array (unsigned-byte 8) (*)) key))
   (declare (type blowfish-p-array p-array))
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (blowfish-mix-native key p-array)
+    (values))
+  #-(and ecl (not ecl-bytecmp))
   (let ((n-key-bytes (length key))
         (j 0))
     (dotimes (i (+ +blowfish-n-rounds+ 2))

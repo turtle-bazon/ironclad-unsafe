@@ -6,6 +6,205 @@
 
 (in-package :crypto-unsafe)
 
+#+(and ecl (not ecl-bytecmp))
+(ffi:clines "
+#ifndef IRONCLAD_HQC_NATIVE
+#define IRONCLAD_HQC_NATIVE
+#include <string.h>
+#include <stdint.h>
+static void
+ir_hqc_clmul64(uint64_t a, uint64_t b, uint64_t *lo, uint64_t *hi)
+{
+  uint64_t rl = 0, rh = 0;
+  uint64_t cur_lo = a, cur_hi = 0;
+  int i;
+  for (i = 0; i < 64; i++)
+    {
+      uint64_t m = (uint64_t) 0 - (b & 1);
+      rl ^= cur_lo & m;
+      rh ^= cur_hi & m;
+      cur_hi = (cur_hi << 1) | (cur_lo >> 63);
+      cur_lo <<= 1;
+      b >>= 1;
+    }
+  *lo = rl;
+  *hi = rh;
+}
+static void
+ir_hqc_kara(uint64_t *o, const uint64_t *a, const uint64_t *b,
+            int size, uint64_t *scratch)
+{
+  if (size == 1)
+    {
+      ir_hqc_clmul64(a[0], b[0], &o[0], &o[1]);
+      return;
+    }
+  {
+    int sl = (size + 1) / 2;
+    int sh = size / 2;
+    uint64_t *alh = scratch;
+    uint64_t *blh = scratch + sl;
+    uint64_t *tmp = scratch + 2 * sl;
+    int i;
+    ir_hqc_kara(o, a, b, sl, scratch);
+    ir_hqc_kara(o + 2 * sl, a + sl, b + sl, sh, scratch);
+    for (i = 0; i < sh; i++)
+      {
+        alh[i] = a[i] ^ a[i + sl];
+        blh[i] = b[i] ^ b[i + sl];
+      }
+    if (sh < sl)
+      {
+        alh[sh] = a[sh];
+        blh[sh] = b[sh];
+      }
+    ir_hqc_kara(tmp, alh, blh, sl, scratch + 4 * sl);
+    for (i = 0; i < 2 * sl; i++)
+      tmp[i] ^= o[i];
+    for (i = 0; i < 2 * sh; i++)
+      tmp[i] ^= o[2 * sl + i];
+    for (i = 0; i < 2 * sl; i++)
+      o[sl + i] ^= tmp[i];
+  }
+}
+static void
+ir_hqc_vec_mul(uint64_t *o, const uint64_t *a, const uint64_t *b,
+               int n64, int rem)
+{
+  uint64_t karat[2048];
+  uint64_t scratch[8192];
+  uint64_t red_mask = (rem >= 64) ? ~(uint64_t) 0
+                                  : (((uint64_t) 1 << rem) - 1);
+  int i;
+  memset(karat, 0, (size_t) (2 * n64) * sizeof(uint64_t));
+  ir_hqc_kara(karat, a, b, n64, scratch);
+  for (i = 0; i < n64; i++)
+    o[i] = karat[i] ^ (karat[i + n64 - 1] >> rem)
+      ^ (karat[i + n64] << (64 - rem));
+  o[n64 - 1] &= red_mask;
+}
+static void
+ir_hqc_vec_add(uint64_t *o, const uint64_t *a, const uint64_t *b, int n)
+{
+  int i;
+  for (i = 0; i < n; i++)
+    o[i] = a[i] ^ b[i];
+}
+static int
+ir_hqc_vec_compare(const uint8_t *a, const uint8_t *b, int n)
+{
+  unsigned int r = 0x100;
+  int i;
+  for (i = 0; i < n; i++)
+    r |= (unsigned int) (a[i] ^ b[i]);
+  return (int) ((r - 1) >> 8);
+}
+static void
+ir_hqc_load8_arr(uint64_t *out64, int outlen, const uint8_t *in8, int inlen)
+{
+  int i = 0, o = 0;
+  while (i + 8 <= inlen && o < outlen)
+    {
+      const uint8_t *p = in8 + i;
+      out64[o] = ((uint64_t) p[0]) | ((uint64_t) p[1] << 8)
+        | ((uint64_t) p[2] << 16) | ((uint64_t) p[3] << 24)
+        | ((uint64_t) p[4] << 32) | ((uint64_t) p[5] << 40)
+        | ((uint64_t) p[6] << 48) | ((uint64_t) p[7] << 56);
+      i += 8;
+      o++;
+    }
+  if (i < inlen && o < outlen)
+    {
+      uint64_t v = 0;
+      int j;
+      for (j = inlen - 1; j >= i; j--)
+        v = (v << 8) | (uint64_t) in8[j];
+      out64[o] = v;
+    }
+}
+static void
+ir_hqc_store8_arr(uint8_t *out8, int outlen, const uint64_t *in64, int inlen)
+{
+  int o = 0, i = 0;
+  while (o < outlen && i < inlen)
+    {
+      out8[o] = (uint8_t) (in64[i] >> ((o & 7) * 8));
+      o++;
+      if ((o & 7) == 0)
+        i++;
+    }
+}
+static void
+ir_hqc_fixed_weight_finish(uint32_t *support, uint64_t *v,
+                           int n64, int weight)
+{
+  int i, j;
+  for (i = weight - 2; i >= 0; i--)
+    {
+      int found = 0;
+      for (j = i + 1; j < weight; j++)
+        if (support[j] == support[i])
+          {
+            found = 1;
+            break;
+          }
+      if (found)
+        support[i] = (uint32_t) i;
+    }
+  memset(v, 0, (size_t) n64 * sizeof(uint64_t));
+  for (i = 0; i < weight; i++)
+    {
+      unsigned int widx = support[i] >> 6;
+      if (widx < (unsigned int) n64)
+        v[widx] |= (uint64_t) 1 << (support[i] & 63);
+    }
+}
+#endif
+")
+
+#+(and ecl (not ecl-bytecmp))
+(progn
+  (defun hqc-vec-mul-native (o a b n64 rem)
+    (ffi:c-inline (o a b n64 rem)
+                  (t t t :unsigned-int :unsigned-int)
+                  :void
+                  "ir_hqc_vec_mul((#0)->array.self.b64, (#1)->array.self.b64, (#2)->array.self.b64, #3, #4);"
+                  :side-effects t)
+    (values))
+  (defun hqc-vec-add-native (o a b n)
+    (ffi:c-inline (o a b n)
+                  (t t t :unsigned-int)
+                  :void
+                  "ir_hqc_vec_add((#0)->array.self.b64, (#1)->array.self.b64, (#2)->array.self.b64, #3);"
+                  :side-effects t)
+    (values))
+  (defun hqc-vec-compare-native (a b n)
+    (ffi:c-inline (a b n)
+                  (t t :unsigned-int)
+                  :int
+                  "ir_hqc_vec_compare((#0)->array.self.b8, (#1)->array.self.b8, #2);"))
+  (defun hqc-load8-arr-native (out64 outlen in8 inlen)
+    (ffi:c-inline (out64 outlen in8 inlen)
+                  (t :unsigned-int t :unsigned-int)
+                  :void
+                  "ir_hqc_load8_arr((#0)->array.self.b64, #1, (#2)->array.self.b8, #3);"
+                  :side-effects t)
+    (values))
+  (defun hqc-store8-arr-native (out8 outlen in64 inlen)
+    (ffi:c-inline (out8 outlen in64 inlen)
+                  (t :unsigned-int t :unsigned-int)
+                  :void
+                  "ir_hqc_store8_arr((#0)->array.self.b8, #1, (#2)->array.self.b64, #3);"
+                  :side-effects t)
+    (values))
+  (defun hqc-fixed-weight-finish-native (support v n64 weight)
+    (ffi:c-inline (support v n64 weight)
+                  (t t :unsigned-int :unsigned-int)
+                  :void
+                  "ir_hqc_fixed_weight_finish((#0)->array.self.b32, (#1)->array.self.b64, #2, #3);"
+                  :side-effects t)
+    (values)))
+
 
 ;;; m_val tables for fixed-weight sampling.
 ;;;
@@ -235,17 +434,27 @@ a fixed eight-step shift-and-add and costs a few tens of cycles."
   (declare (type (array (unsigned-byte 64) (*)) o v1 v2)
            (type fixnum size)
            (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (hqc-vec-add-native o v1 v2 size)
+    (return-from hqc-vec-add o))
   (dotimes (i size o)
     (setf (aref o i) (logxor (aref v1 i) (aref v2 i)))))
 
 (defun hqc-vec-compare (v1 v2 size-bytes)
   "0 if equal over SIZE-BYTES, 1 otherwise."
+  #+(and ecl (not ecl-bytecmp))
+  (return-from hqc-vec-compare (hqc-vec-compare-native v1 v2 size-bytes))
   (let ((r #x100))
     (dotimes (i size-bytes)
       (setf r (logior r (logxor (aref v1 i) (aref v2 i)))))
     (ash (1- r) -8)))
 
 (defun hqc-load8-arr (out64 outlen in8 inlen)
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (hqc-load8-arr-native out64 outlen in8 inlen)
+    (return-from hqc-load8-arr (values)))
   (let ((index-in 0)
         (index-out 0))
     (when (and (>= inlen 8) (>= outlen 1))
@@ -263,6 +472,10 @@ a fixed eight-step shift-and-add and costs a few tens of cycles."
     (values)))
 
 (defun hqc-store8-arr (out8 outlen in64 inlen)
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (hqc-store8-arr-native out8 outlen in64 inlen)
+    (return-from hqc-store8-arr (values)))
   (let ((index-out 0)
         (index-in 0))
     (loop while (and (< index-out outlen) (< index-in inlen))
@@ -354,6 +567,19 @@ Mirrors the reference: partial 8-byte blocks are fully consumed."
     (hqc-cond-sub (hqc-u32 r) n)))
 
 (defun hqc-vec-set-random-fixed-weight (expander v weight)
+  #+(and ecl (not ecl-bytecmp))
+  (let* ((rand-bytes (hqc-seedexpander-squeeze expander (* 4 weight)))
+         (support (make-array weight :element-type '(unsigned-byte 32)
+                                       :initial-element 0)))
+    (dotimes (i weight)
+      (let ((w (logior (aref rand-bytes (* 4 i))
+                       (ash (aref rand-bytes (+ (* 4 i) 1)) 8)
+                       (ash (aref rand-bytes (+ (* 4 i) 2)) 16)
+                       (ash (aref rand-bytes (+ (* 4 i) 3)) 24))))
+        (setf (aref support i)
+              (logand #xFFFFFFFF (+ i (hqc-support-reduce w i))))))
+    (hqc-fixed-weight-finish-native support v (hqc-vec-n-64) weight)
+    (return-from hqc-vec-set-random-fixed-weight (values)))
   (let* ((rand-bytes (hqc-seedexpander-squeeze expander (* 4 weight)))
          (support (make-array weight :element-type '(unsigned-byte 32)
                                        :initial-element 0))
@@ -509,6 +735,10 @@ Returns the low and high halves as two values."
 (defun hqc-vec-mul (o v1 v2)
   (declare (type (simple-array (unsigned-byte 64) (*)) o v1 v2)
            (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (hqc-vec-mul-native o v1 v2 (hqc-vec-n-64) (mod (hqc-n) 64))
+    (return-from hqc-vec-mul (values)))
   (let* ((n64 (hqc-vec-n-64))
          (karat (hqc-u64vec (* 2 n64))))
     (declare (type fixnum n64)

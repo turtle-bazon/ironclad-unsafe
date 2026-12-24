@@ -184,15 +184,154 @@
   (sha256ni-compress-block regs block +sha256-round-constants+)
   regs)
 
+;;; ECL's portable Lisp arithmetic is slow enough for SHA-256 to dominate
+;;; XMSS tree hashing (one XMSS tree needs about six million compression
+;;; blocks), so ECL builds use C-inline SHA-256 compression.  Keeping the
+;;; whole compression in C avoids the C integer promotion and truncation
+;;; problems of composing it from the per-operation FFI:C-INLINE helpers
+;;; used by IRONCLAD-UNSAFE-ASSEMBLY.
+#+(and ecl (not ecl-bytecmp))
+(ffi:clines "
+#ifndef IRONCLAD_SHA256_NATIVE
+#define IRONCLAD_SHA256_NATIVE
+#define IRONCLAD_SHA256_ROTR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+static void
+ironclad_sha256_compress_words(uint32_t *r, const uint32_t *b, const uint32_t *k)
+{
+  uint32_t a = r[0], bb = r[1], cc = r[2], d = r[3];
+  uint32_t e = r[4], f = r[5], g = r[6], h = r[7];
+  uint32_t w[64];
+  uint32_t s0, s1, S0, S1, ch, maj, t1, t2;
+  int i;
+  for (i = 0; i < 16; i++)
+    w[i] = b[i];
+  for (i = 16; i < 64; i++)
+    {
+      s0 = IRONCLAD_SHA256_ROTR(w[i - 15], 7)
+         ^ IRONCLAD_SHA256_ROTR(w[i - 15], 18)
+         ^ (w[i - 15] >> 3);
+      s1 = IRONCLAD_SHA256_ROTR(w[i - 2], 17)
+         ^ IRONCLAD_SHA256_ROTR(w[i - 2], 19)
+         ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+  for (i = 0; i < 64; i++)
+    {
+      S1 = IRONCLAD_SHA256_ROTR(e, 6)
+         ^ IRONCLAD_SHA256_ROTR(e, 11)
+         ^ IRONCLAD_SHA256_ROTR(e, 25);
+      ch = (e & f) ^ ((~e) & g);
+      t1 = h + S1 + ch + k[i] + w[i];
+      S0 = IRONCLAD_SHA256_ROTR(a, 2)
+         ^ IRONCLAD_SHA256_ROTR(a, 13)
+         ^ IRONCLAD_SHA256_ROTR(a, 22);
+      maj = (a & bb) ^ (a & cc) ^ (bb & cc);
+      t2 = S0 + maj;
+      h = g;
+      g = f;
+      f = e;
+      e = d + t1;
+      d = cc;
+      cc = bb;
+      bb = a;
+      a = t1 + t2;
+    }
+  r[0] += a;
+  r[1] += bb;
+  r[2] += cc;
+  r[3] += d;
+  r[4] += e;
+  r[5] += f;
+  r[6] += g;
+  r[7] += h;
+}
+static void
+ironclad_sha256_compress_bytes(uint32_t *r, const uint8_t *b, const uint32_t *k)
+{
+  uint32_t w[16];
+  int i;
+  for (i = 0; i < 16; i++)
+    w[i] = ((uint32_t) b[4 * i] << 24)
+         | ((uint32_t) b[4 * i + 1] << 16)
+         | ((uint32_t) b[4 * i + 2] << 8)
+         | (uint32_t) b[4 * i + 3];
+  ironclad_sha256_compress_words(r, w, k);
+}
+static void
+ironclad_sha256_digest_bytes(uint8_t *out, const uint8_t *msg, size_t len,
+                            const uint32_t *k)
+{
+  uint32_t r[8] = {0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+                   0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U};
+  uint8_t block[64];
+  size_t rem;
+  uint64_t bits = (uint64_t) len * 8;
+  int i;
+  while (len >= 64)
+    {
+      ironclad_sha256_compress_bytes(r, msg, k);
+      msg += 64;
+      len -= 64;
+    }
+  rem = len;
+  for (i = 0; i < 64; i++)
+    block[i] = 0;
+  for (i = 0; i < (int) rem; i++)
+    block[i] = msg[i];
+  block[rem] = 0x80;
+  if (rem >= 56)
+    {
+      ironclad_sha256_compress_bytes(r, block, k);
+      for (i = 0; i < 64; i++)
+        block[i] = 0;
+    }
+  for (i = 0; i < 8; i++)
+    block[56 + i] = (uint8_t) (bits >> (56 - 8 * i));
+  ironclad_sha256_compress_bytes(r, block, k);
+  for (i = 0; i < 8; i++)
+    {
+      out[4 * i] = (uint8_t) (r[i] >> 24);
+      out[4 * i + 1] = (uint8_t) (r[i] >> 16);
+      out[4 * i + 2] = (uint8_t) (r[i] >> 8);
+      out[4 * i + 3] = (uint8_t) r[i];
+    }
+}
+#endif
+")
+
+#+(and ecl (not ecl-bytecmp))
+(defun sha256-compress-native (regs block)
+  (declare (type sha256-regs regs)
+           (type (simple-array (unsigned-byte 32) (64)) block))
+  (ffi:c-inline (regs block +sha256-round-constants+)
+                (t t t)
+                :void
+                "ironclad_sha256_compress_words((#0)->array.self.b32, (#1)->array.self.b32, (#2)->array.self.b32);"
+                :side-effects t)
+  regs)
+
+#+(and ecl (not ecl-bytecmp))
+(defun sha256-native-octets (input)
+  "Return the SHA-256 of INPUT as a fresh simple 32-octet vector."
+  (declare (type (simple-array (unsigned-byte 8) (*)) input))
+  (let ((out (make-array 32 :element-type '(unsigned-byte 8))))
+    (ffi:c-inline (input out +sha256-round-constants+)
+                  (t t t)
+                  :void
+                  "ironclad_sha256_digest_bytes((#1)->array.self.b8, (#0)->array.self.b8, (#0)->array.dim, (#2)->array.self.b32);"
+                  :side-effects t)
+    out))
+
 (defun sha256-compress-word-block (regs block)
   "Compress one 16-word big-endian BLOCK into REGS.
    BLOCK must hold the sixteen message words in big-endian order; the
-   message schedule is either computed by the SHA-NI VOP or expanded in
-   place by the portable path.  Every compression goes through this
-   function so that the final block of a message is as fast as the
-   streaming ones: the finalizer used to take the portable path even on
-   machines with SHA-NI, which made hashing a short message (the common
-   case for HMAC and HKDF) several times slower than it needed to be."
+   message schedule is either computed by the SHA-NI VOP, by ECL's
+   C-inline compressor, or expanded in place by the portable path.  Every
+   compression goes through this function so that the final block of a
+   message is as fast as the streaming ones: the finalizer used to take
+   the portable path even on machines with SHA-NI, which made hashing a
+   short message (the common case for HMAC and HKDF) several times
+   slower than it needed to be."
   (declare (type sha256-regs regs)
            (type (simple-array (unsigned-byte 32) (64)) block))
   #+(and sbcl x86-64)
@@ -201,7 +340,10 @@
       (progn
         (sha256-expand-block block)
         (update-sha256-block regs block)))
-  #-(and sbcl x86-64)
+  #+(and ecl (not ecl-bytecmp))
+  (sha256-compress-native regs block)
+  #-(or (and sbcl x86-64)
+        (and ecl (not ecl-bytecmp)))
   (progn
     (sha256-expand-block block)
     (update-sha256-block regs block))
@@ -262,7 +404,10 @@
                  (progn
                    (sha256-expand-block block)
                    (update-sha256-block-fast (sha256-regs state) block)))
-             #-(and sbcl x86-64)
+             #+(and ecl (not ecl-bytecmp))
+             (sha256-compress-native (sha256-regs state) block)
+             #-(or (and sbcl x86-64)
+                   (and ecl (not ecl-bytecmp)))
              (progn
                (sha256-expand-block block)
                (update-sha256-block-fast (sha256-regs state) block)))))

@@ -3,6 +3,110 @@
 
 (in-package :crypto-unsafe)
 
+;;; ECL boxes every 64-bit lane operation.  Run the Keccak-f[1600] permutation
+;;; and the lane-oriented absorb/extract helpers in C-inline code on ECL.
+#+(and ecl (not ecl-bytecmp))
+(ffi:clines "
+#ifndef IRONCLAD_KECCAK_NATIVE
+#define IRONCLAD_KECCAK_NATIVE
+static uint64_t
+ironclad_keccak_rotl64(uint64_t x, int n)
+{
+  if (n == 0)
+    return x;
+  return (x << n) | (x >> (64 - n));
+}
+static uint64_t
+ironclad_keccak_load_le64(const uint8_t *p)
+{
+  return ((uint64_t) p[0])
+       | ((uint64_t) p[1] << 8)
+       | ((uint64_t) p[2] << 16)
+       | ((uint64_t) p[3] << 24)
+       | ((uint64_t) p[4] << 32)
+       | ((uint64_t) p[5] << 40)
+       | ((uint64_t) p[6] << 48)
+       | ((uint64_t) p[7] << 56);
+}
+static void
+ironclad_keccak_f1600(uint64_t *st)
+{
+  static const uint64_t rc[24] = {
+    0x0000000000000001ULL, 0x0000000000008082ULL,
+    0x800000000000808aULL, 0x8000000080008000ULL,
+    0x000000000000808bULL, 0x0000000080000001ULL,
+    0x8000000080008081ULL, 0x8000000000008009ULL,
+    0x000000000000008aULL, 0x0000000000000088ULL,
+    0x0000000080008009ULL, 0x000000008000000aULL,
+    0x000000008000808bULL, 0x800000000000008bULL,
+    0x8000000000008089ULL, 0x8000000000008003ULL,
+    0x8000000000008002ULL, 0x8000000000000080ULL,
+    0x000000000000800aULL, 0x800000008000000aULL,
+    0x8000000080008081ULL, 0x8000000000008080ULL,
+    0x0000000080000001ULL, 0x8000000080008008ULL
+  };
+  static const uint8_t rot[25] = {
+    0, 1, 62, 28, 27,
+    36, 44, 6, 55, 20,
+    3, 10, 43, 25, 39,
+    41, 45, 15, 21, 8,
+    18, 2, 61, 56, 14
+  };
+  uint64_t c[5], d[5], b[25];
+  int r, x, y;
+  for (r = 0; r < 24; r++)
+    {
+      for (x = 0; x < 5; x++)
+        c[x] = st[x] ^ st[x + 5] ^ st[x + 10] ^ st[x + 15] ^ st[x + 20];
+      for (x = 0; x < 5; x++)
+        d[x] = c[(x + 4) % 5] ^ ironclad_keccak_rotl64(c[(x + 1) % 5], 1);
+      for (y = 0; y < 5; y++)
+        for (x = 0; x < 5; x++)
+          st[x + 5 * y] ^= d[x];
+      for (y = 0; y < 5; y++)
+        for (x = 0; x < 5; x++)
+          {
+            int nx = y;
+            int ny = (2 * x + 3 * y) % 5;
+            b[nx + 5 * ny] = ironclad_keccak_rotl64(st[x + 5 * y],
+                                                  rot[x + 5 * y]);
+          }
+      for (y = 0; y < 5; y++)
+        for (x = 0; x < 5; x++)
+          st[x + 5 * y] = b[x + 5 * y]
+            ^ ((~b[(x + 1) % 5 + 5 * y]) & b[(x + 2) % 5 + 5 * y]);
+      st[0] ^= rc[r];
+    }
+}
+static void
+ironclad_keccak_merge(uint64_t *state, size_t rate_bytes,
+                      const uint8_t *input, size_t start)
+{
+  size_t lanes = rate_bytes / 8;
+  size_t i;
+  for (i = 0; i < lanes; i++)
+    state[i] ^= ironclad_keccak_load_le64(input + start + 8 * i);
+}
+static void
+ironclad_keccak_extract(const uint64_t *state, uint8_t *digest,
+                        size_t start, size_t output_bytes)
+{
+  size_t i;
+  for (i = 0; i < 25 && i * 8 < output_bytes; i++)
+    {
+      uint64_t lane = state[i];
+      size_t off = i * 8;
+      size_t n = output_bytes - off;
+      size_t j;
+      if (n > 8)
+        n = 8;
+      for (j = 0; j < n; j++)
+        digest[start + off + j] = (uint8_t) (lane >> (8 * j));
+    }
+}
+#endif
+")
+
 
 ;;;
 ;;; Keccak state and parameters
@@ -91,6 +195,14 @@
            (type (simple-array (unsigned-byte 8) (*)) input)
            (type fixnum start)
            (optimize (speed 3) (space 0) (safety 0) (debug 0)))
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (ffi:c-inline (state bit-rate input start)
+                  (t :unsigned-int t :unsigned-int)
+                  :void
+                  "ironclad_keccak_merge((#0)->array.self.b64, (size_t) #1 / 8, (#2)->array.self.b8, (size_t) #3);"
+                  :side-effects t)
+    (return-from keccak-state-merge-input (values)))
   (let ((rate-bytes (truncate bit-rate 8)))
     (declare (type (integer 0 200) rate-bytes))
     (dotimes (y +keccak-state-rows+)
@@ -123,6 +235,14 @@
     (declare (type keccak-state state)
              (type fixnum output-bytes start)
              (type (simple-array (unsigned-byte 8) (*)) digest))
+    #+(and ecl (not ecl-bytecmp))
+    (progn
+      (ffi:c-inline (state digest start output-bytes)
+                    (t t :unsigned-int :unsigned-int)
+                    :void
+                    "ironclad_keccak_extract((#0)->array.self.b64, (#1)->array.self.b8, (size_t) #2, (size_t) #3);"
+                    :side-effects t)
+      (return-from keccak-state-extract-output digest))
     ;; Only the first LANES elements can contribute output: the digest is
     ;; the little-endian state array, so element N lives at byte 8N.  When
     ;; the whole lane fits, store it with one unaligned 64-bit write; the
@@ -245,6 +365,12 @@ the content on normal form exit."
   #+(and sbcl x86-64 ironclad-unsafe-assembly)
   (when (and *keccak-asm-enabled* (bmi1-supported-p))
     (keccak-f1600-andn-asm state +keccak-round-constants+)
+    (return-from keccak-rounds (values)))
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (ffi:c-inline (state) (t) :void
+                  "ironclad_keccak_f1600((#0)->array.self.b64);"
+                  :side-effects t)
     (return-from keccak-rounds (values)))
   (with-keccak-state-accessors (state)
     (with-temp-keccak-state (b)

@@ -6,6 +6,197 @@
 
 (in-package :crypto-unsafe)
 
+;;; Argon2 compression works on 64-bit words.  ECL boxes every word
+;;; operation in generic arithmetic, so execute the block mixing in C-inline
+;;; code on ECL.
+#+(and ecl (not ecl-bytecmp))
+(ffi:clines "
+#ifndef IRONCLAD_ARGON2_NATIVE
+#define IRONCLAD_ARGON2_NATIVE
+#define IRONCLAD_A2_ROR64(x, n) (((x) >> (n)) | ((x) << (64 - (n))))
+static uint64_t
+ironclad_a2_load_le64(const uint8_t *p)
+{
+  return ((uint64_t) p[0])
+       | ((uint64_t) p[1] << 8)
+       | ((uint64_t) p[2] << 16)
+       | ((uint64_t) p[3] << 24)
+       | ((uint64_t) p[4] << 32)
+       | ((uint64_t) p[5] << 40)
+       | ((uint64_t) p[6] << 48)
+       | ((uint64_t) p[7] << 56);
+}
+static void
+ironclad_a2_store_le64(uint8_t *p, uint64_t v)
+{
+  p[0] = (uint8_t) v;
+  p[1] = (uint8_t) (v >> 8);
+  p[2] = (uint8_t) (v >> 16);
+  p[3] = (uint8_t) (v >> 24);
+  p[4] = (uint8_t) (v >> 32);
+  p[5] = (uint8_t) (v >> 40);
+  p[6] = (uint8_t) (v >> 48);
+  p[7] = (uint8_t) (v >> 56);
+}
+static void
+ironclad_a2_g(uint64_t *a, uint64_t *b, uint64_t *c, uint64_t *d)
+{
+  uint64_t x = *a, y = *b, z = *c, w = *d;
+  x += y + 2 * (uint64_t) ((uint32_t) x) * (uint32_t) y;
+  w = IRONCLAD_A2_ROR64(w ^ x, 32);
+  z += w + 2 * (uint64_t) ((uint32_t) z) * (uint32_t) w;
+  y = IRONCLAD_A2_ROR64(y ^ z, 24);
+  x += y + 2 * (uint64_t) ((uint32_t) x) * (uint32_t) y;
+  w = IRONCLAD_A2_ROR64(w ^ x, 16);
+  z += w + 2 * (uint64_t) ((uint32_t) z) * (uint32_t) w;
+  y = IRONCLAD_A2_ROR64(y ^ z, 63);
+  *a = x; *b = y; *c = z; *d = w;
+}
+static void
+ironclad_a2_rounds(uint64_t *v)
+{
+  int i;
+  for (i = 0; i < 128; i += 16)
+    {
+      ironclad_a2_g(v + i, v + i + 4, v + i + 8, v + i + 12);
+      ironclad_a2_g(v + i + 1, v + i + 5, v + i + 9, v + i + 13);
+      ironclad_a2_g(v + i + 2, v + i + 6, v + i + 10, v + i + 14);
+      ironclad_a2_g(v + i + 3, v + i + 7, v + i + 11, v + i + 15);
+      ironclad_a2_g(v + i, v + i + 5, v + i + 10, v + i + 15);
+      ironclad_a2_g(v + i + 1, v + i + 6, v + i + 11, v + i + 12);
+      ironclad_a2_g(v + i + 2, v + i + 7, v + i + 8, v + i + 13);
+      ironclad_a2_g(v + i + 3, v + i + 4, v + i + 9, v + i + 14);
+    }
+  for (i = 0; i < 16; i += 2)
+    {
+      ironclad_a2_g(v + i, v + i + 32, v + i + 64, v + i + 96);
+      ironclad_a2_g(v + i + 1, v + i + 33, v + i + 65, v + i + 97);
+      ironclad_a2_g(v + i + 16, v + i + 48, v + i + 80, v + i + 112);
+      ironclad_a2_g(v + i + 17, v + i + 49, v + i + 81, v + i + 113);
+      ironclad_a2_g(v + i, v + i + 33, v + i + 80, v + i + 113);
+      ironclad_a2_g(v + i + 1, v + i + 48, v + i + 81, v + i + 96);
+      ironclad_a2_g(v + i + 16, v + i + 49, v + i + 64, v + i + 97);
+      ironclad_a2_g(v + i + 17, v + i + 32, v + i + 65, v + i + 112);
+    }
+}
+static void
+ironclad_a2_load(uint64_t *b, const uint8_t *bytes)
+{
+  size_t i;
+  for (i = 0; i < 128; i++)
+    b[i] = ironclad_a2_load_le64(bytes + 8 * i);
+}
+static void
+ironclad_a2_store(uint8_t *bytes, const uint64_t *work, size_t start)
+{
+  size_t i;
+  const uint64_t *b = work + start * 128;
+  for (i = 0; i < 128; i++)
+    ironclad_a2_store_le64(bytes + 8 * i, b[i]);
+}
+static void
+ironclad_a2_copy(uint64_t *dst, size_t dst_start,
+                 const uint64_t *src, size_t src_start)
+{
+  size_t i;
+  uint64_t *d = dst + dst_start * 128;
+  const uint64_t *s = src + src_start * 128;
+  for (i = 0; i < 128; i++)
+    d[i] = s[i];
+}
+static void
+ironclad_a2_xor(uint64_t *dst, size_t dst_start,
+                const uint64_t *src, size_t src_start)
+{
+  size_t i;
+  uint64_t *d = dst + dst_start * 128;
+  const uint64_t *s = src + src_start * 128;
+  for (i = 0; i < 128; i++)
+    d[i] ^= s[i];
+}
+static void
+ironclad_a2_compress(uint64_t *work, size_t r, size_t x, size_t y, int xoring)
+{
+  uint64_t tmp[128];
+  size_t i;
+  const uint64_t *xp = work + x * 128;
+  const uint64_t *yp = work + y * 128;
+  uint64_t *rp = work + r * 128;
+  for (i = 0; i < 128; i++)
+    tmp[i] = xp[i] ^ yp[i];
+  if (xoring)
+    for (i = 0; i < 128; i++)
+      rp[i] ^= tmp[i];
+  else
+    for (i = 0; i < 128; i++)
+      rp[i] = tmp[i];
+  ironclad_a2_rounds(tmp);
+  for (i = 0; i < 128; i++)
+    rp[i] ^= tmp[i];
+}
+static void
+ironclad_a2_unary(uint64_t *b)
+{
+  uint64_t tmp[128];
+  size_t i;
+  for (i = 0; i < 128; i++)
+    tmp[i] = b[i];
+  ironclad_a2_rounds(b);
+  for (i = 0; i < 128; i++)
+    b[i] ^= tmp[i];
+}
+#endif
+")
+
+#+(and ecl (not ecl-bytecmp))
+(defun argon2-load-block-native (b bytes)
+  (ffi:c-inline (b bytes) (t t) :void
+                "ironclad_a2_load((#0)->array.self.b64, (#1)->array.self.b8);"
+                :side-effects t)
+  (values))
+
+#+(and ecl (not ecl-bytecmp))
+(defun argon2-store-block-native (bytes b start2)
+  (ffi:c-inline (bytes b start2) (t t :unsigned-int) :void
+                "ironclad_a2_store((#0)->array.self.b8, (#1)->array.self.b64, (size_t) #2);"
+                :side-effects t)
+  (values))
+
+#+(and ecl (not ecl-bytecmp))
+(defun argon2-copy-block-native (b1 start1 b2 start2)
+  (ffi:c-inline (b1 start1 b2 start2) (t :unsigned-int t :unsigned-int) :void
+                "ironclad_a2_copy((#0)->array.self.b64, (size_t) #1, (#2)->array.self.b64, (size_t) #3);"
+                :side-effects t)
+  (values))
+
+#+(and ecl (not ecl-bytecmp))
+(defun argon2-xor-block-native (b1 start1 b2 start2)
+  (ffi:c-inline (b1 start1 b2 start2) (t :unsigned-int t :unsigned-int) :void
+                "ironclad_a2_xor((#0)->array.self.b64, (size_t) #1, (#2)->array.self.b64, (size_t) #3);"
+                :side-effects t)
+  (values))
+
+#+(and ecl (not ecl-bytecmp))
+(defun argon2-g-copy-native (work r x y)
+  (ffi:c-inline (work r x y) (t :unsigned-int :unsigned-int :unsigned-int) :void
+                "ironclad_a2_compress((#0)->array.self.b64, (size_t) #1, (size_t) #2, (size_t) #3, 0);"
+                :side-effects t)
+  (values))
+
+#+(and ecl (not ecl-bytecmp))
+(defun argon2-g-xor-native (work r x y)
+  (ffi:c-inline (work r x y) (t :unsigned-int :unsigned-int :unsigned-int) :void
+                "ironclad_a2_compress((#0)->array.self.b64, (size_t) #1, (size_t) #2, (size_t) #3, 1);"
+                :side-effects t)
+  (values))
+
+#+(and ecl (not ecl-bytecmp))
+(defun argon2-unary-g-native (b)
+  (ffi:c-inline (b) (t) :void
+                "ironclad_a2_unary((#0)->array.self.b64);"
+                :side-effects t)
+  (values))
+
 
 (defclass argon2 ()
   ((block :accessor argon2-block :type (simple-array (unsigned-byte 64) (128)))
@@ -39,31 +230,47 @@
 (defun argon2-load-block (b bytes)
   (declare (type (simple-array (unsigned-byte 64) (*)) b)
            (type (simple-array (unsigned-byte 8) (*)) bytes))
-  (dotimes (i +argon2-block-size+)
-    (setf (aref b i) (ub64ref/le bytes (* 8 i))))
-  (values))
+  #+(and ecl (not ecl-bytecmp))
+  (progn (argon2-load-block-native b bytes) (values))
+  #-(and ecl (not ecl-bytecmp))
+  (progn
+    (dotimes (i +argon2-block-size+)
+      (setf (aref b i) (ub64ref/le bytes (* 8 i))))
+    (values)))
 
 (defun argon2-store-block (bytes b &key (start2 0))
   (declare (type (simple-array (unsigned-byte 64) (*)) b)
            (type (simple-array (unsigned-byte 8) (*)) bytes))
-  (dotimes (i +argon2-block-size+)
-    (setf (ub64ref/le bytes (* 8 i)) (aref b (+ (* +argon2-block-size+ start2) i))))
-  (values))
+  #+(and ecl (not ecl-bytecmp))
+  (progn (argon2-store-block-native bytes b start2) (values))
+  #-(and ecl (not ecl-bytecmp))
+  (progn
+    (dotimes (i +argon2-block-size+)
+      (setf (ub64ref/le bytes (* 8 i)) (aref b (+ (* +argon2-block-size+ start2) i))))
+    (values)))
 
 (defun argon2-copy-block (b1 b2 &key (start1 0) (start2 0))
   (declare (type (simple-array (unsigned-byte 64) (*)) b1 b2))
-  (dotimes (i +argon2-block-size+)
-    (setf (aref b1 (+ (* +argon2-block-size+ start1) i))
-          (aref b2 (+ (* +argon2-block-size+ start2) i))))
-  (values))
+  #+(and ecl (not ecl-bytecmp))
+  (progn (argon2-copy-block-native b1 start1 b2 start2) (values))
+  #-(and ecl (not ecl-bytecmp))
+  (progn
+    (dotimes (i +argon2-block-size+)
+      (setf (aref b1 (+ (* +argon2-block-size+ start1) i))
+            (aref b2 (+ (* +argon2-block-size+ start2) i))))
+    (values)))
 
 (defun argon2-xor-block (b1 b2 &key (start1 0) (start2 0))
   (declare (type (simple-array (unsigned-byte 64) (*)) b1 b2))
-  (dotimes (i +argon2-block-size+)
-    (setf (aref b1 (+ (* +argon2-block-size+ start1) i))
-          (logxor (aref b1 (+ (* +argon2-block-size+ start1) i))
-                  (aref b2 (+ (* +argon2-block-size+ start2) i)))))
-  (values))
+  #+(and ecl (not ecl-bytecmp))
+  (progn (argon2-xor-block-native b1 start1 b2 start2) (values))
+  #-(and ecl (not ecl-bytecmp))
+  (progn
+    (dotimes (i +argon2-block-size+)
+      (setf (aref b1 (+ (* +argon2-block-size+ start1) i))
+            (logxor (aref b1 (+ (* +argon2-block-size+ start1) i))
+                    (aref b2 (+ (* +argon2-block-size+ start2) i)))))
+    (values)))
 
 (defun argon2-update-digester-32 (digester input)
   (update-mac digester (integer-to-octets input :n-bits 32 :big-endian nil))
@@ -117,6 +324,14 @@
 
 (defun argon2-g-rounds (work-block)
   (declare (type argon2-block work-block))
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (ffi:c-inline (work-block) (t) :void
+                  "ironclad_a2_rounds((#0)->array.self.b64);"
+                  :side-effects t)
+    (values))
+  #-(and ecl (not ecl-bytecmp))
+  (progn
   (loop for i from 0 below 128 by 16 do
     (argon2-round (aref work-block i)
                   (aref work-block (+ i 1))
@@ -151,10 +366,13 @@
                   (aref work-block (+ i 97))
                   (aref work-block (+ i 112))
                   (aref work-block (+ i 113))))
-  (values))
+  (values)))
 
 (defun argon2-g-copy (work-area r x y)
   (declare (type (simple-array (unsigned-byte 64) (*)) work-area))
+  #+(and ecl (not ecl-bytecmp))
+  (progn (argon2-g-copy-native work-area r x y) (values))
+  #-(and ecl (not ecl-bytecmp))
   (let ((tmp (make-array +argon2-block-size+ :element-type '(unsigned-byte 64))))
     (declare (type argon2-block tmp)
              (dynamic-extent tmp))
@@ -167,6 +385,9 @@
 
 (defun argon2-g-xor (work-area r x y)
   (declare (type (simple-array (unsigned-byte 64) (*)) work-area))
+  #+(and ecl (not ecl-bytecmp))
+  (progn (argon2-g-xor-native work-area r x y) (values))
+  #-(and ecl (not ecl-bytecmp))
   (let ((tmp (make-array +argon2-block-size+ :element-type '(unsigned-byte 64))))
     (declare (type argon2-block tmp)
              (dynamic-extent tmp))
@@ -179,6 +400,9 @@
 
 (defun argon2-unary-g (work-block)
   (declare (type argon2-block work-block))
+  #+(and ecl (not ecl-bytecmp))
+  (progn (argon2-unary-g-native work-block) (values))
+  #-(and ecl (not ecl-bytecmp))
   (let ((tmp (make-array +argon2-block-size+ :element-type '(unsigned-byte 64))))
     (declare (type argon2-block tmp)
              (dynamic-extent tmp))

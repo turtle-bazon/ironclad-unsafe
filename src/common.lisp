@@ -849,7 +849,23 @@ without subsequently calling EXPAND-BLOCK results in undefined behavior."
    (* 64 vm:byte-bits))
   #+(and :sbcl :big-endian)
   (sb-kernel:ub8-bash-copy buffer offset block 0 64)
-  #-(or (and :sbcl :big-endian) (and :cmu :big-endian))
+  #+(and ecl (not ecl-bytecmp))
+  (ffi:c-inline (block buffer offset)
+                (t t :unsigned-int)
+                :void
+                "{
+uint32_t *out = (#0)->array.self.b32;
+uint8_t *in = (#1)->array.self.b8 + #2;
+int i;
+for (i = 0; i < 16; i++)
+  out[i] = ((uint32_t) in[4 * i] << 24)
+         | ((uint32_t) in[4 * i + 1] << 16)
+         | ((uint32_t) in[4 * i + 2] << 8)
+         | (uint32_t) in[4 * i + 3];
+}"
+                :side-effects t)
+  #-(or (and :sbcl :big-endian) (and :cmu :big-endian)
+        (and ecl (not ecl-bytecmp)))
   (loop for i of-type (integer 0 16) from 0
         for j of-type (integer 0 #.array-dimension-limit)
         from offset to (+ offset 63) by 4

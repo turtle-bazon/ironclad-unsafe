@@ -7,6 +7,455 @@
 
 (in-package :crypto-unsafe)
 
+#+(and ecl (not ecl-bytecmp))
+(ffi:clines "
+#ifndef IRONCLAD_MCE_NATIVE
+#define IRONCLAD_MCE_NATIVE
+#include <string.h>
+#include <stdint.h>
+static uint64_t
+ir_mce_load_le64(const uint8_t *p)
+{
+  return ((uint64_t) p[0]) | ((uint64_t) p[1] << 8)
+    | ((uint64_t) p[2] << 16) | ((uint64_t) p[3] << 24)
+    | ((uint64_t) p[4] << 32) | ((uint64_t) p[5] << 40)
+    | ((uint64_t) p[6] << 48) | ((uint64_t) p[7] << 56);
+}
+static uint32_t
+ir_mce_load_le32(const uint8_t *p)
+{
+  return ((uint32_t) p[0]) | ((uint32_t) p[1] << 8)
+    | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
+}
+static void
+ir_mce_store_le64(uint8_t *p, uint64_t v)
+{
+  int i;
+  for (i = 0; i < 8; i++)
+    p[i] = (uint8_t) (v >> (8 * i));
+}
+static uint64_t
+ir_mce_transpose_mask(int s)
+{
+  uint64_t m = 0;
+  int i;
+  for (i = 0; i < 64; i++)
+    if ((i & s) == 0)
+      m |= (uint64_t) 1 << i;
+  return m;
+}
+static void
+ir_mce_transpose(uint64_t *out, const uint64_t *src)
+{
+  uint64_t res[64];
+  int d;
+  memcpy(res, src, 64 * sizeof(uint64_t));
+  for (d = 5; d >= 0; d--)
+    {
+      int s = 1 << d;
+      uint64_t lo = ir_mce_transpose_mask(s);
+      uint64_t hi = ~lo;
+      int i, j;
+      for (i = 0; i < 64; i += 2 * s)
+        for (j = i; j < i + s; j++)
+          {
+            uint64_t av = res[j], bv = res[j + s];
+            res[j] = (av & lo) | ((bv & lo) << s);
+            res[j + s] = ((av & hi) >> s) | (bv & hi);
+          }
+    }
+  memcpy(out, res, 64 * sizeof(uint64_t));
+}
+static void
+ir_mce_layer(uint64_t *data, const uint64_t *bits, int lgs)
+{
+  int s = 1 << lgs;
+  int k = 0;
+  int i, j;
+  for (i = 0; i < 64; i += 2 * s)
+    for (j = i; j < i + s; j++)
+      {
+        uint64_t d = (data[j] ^ data[j + s]) & bits[k++];
+        data[j] ^= d;
+        data[j + s] ^= d;
+      }
+}
+static void
+ir_mce_layer_ex(uint64_t *data, const uint64_t *bits, int lgs)
+{
+  int s = 1 << lgs;
+  int k = 0;
+  int i, j;
+  for (i = 0; i < 128; i += 2 * s)
+    for (j = i; j < i + s; j++)
+      {
+        uint64_t d = (data[j] ^ data[j + s]) & bits[k++];
+        data[j] ^= d;
+        data[j + s] ^= d;
+      }
+}
+static void
+ir_mce_layer_in(uint64_t *rv0, uint64_t *rv1, const uint64_t *bits, int lgs)
+{
+  int s = 1 << lgs;
+  int k = 0;
+  int i, j;
+  for (i = 0; i < 64; i += 2 * s)
+    for (j = i; j < i + s; j++)
+      {
+        uint64_t d0 = (rv0[j] ^ rv0[j + s]) & bits[k++];
+        rv0[j] ^= d0;
+        rv0[j + s] ^= d0;
+        {
+          uint64_t d1 = (rv1[j] ^ rv1[j + s]) & bits[k++];
+          rv1[j] ^= d1;
+          rv1[j + s] ^= d1;
+        }
+      }
+}
+static void
+ir_mce_apply_benes_12(uint8_t *r, const uint8_t *bits)
+{
+  uint64_t bs[64], cond[64], tmp[64];
+  int i, low, off = 0;
+  for (i = 0; i < 64; i++)
+    bs[i] = ir_mce_load_le64(r + 8 * i);
+  ir_mce_transpose(bs, bs);
+  for (low = 0; low < 6; low++)
+    {
+      for (i = 0; i < 64; i++)
+        cond[i] = ir_mce_load_le32(bits + off + 4 * i);
+      off += 256;
+      ir_mce_transpose(tmp, cond);
+      memcpy(cond, tmp, sizeof(cond));
+      ir_mce_layer(bs, cond, low);
+    }
+  ir_mce_transpose(bs, bs);
+  for (low = 0; low < 6; low++)
+    {
+      for (i = 0; i < 32; i++)
+        cond[i] = ir_mce_load_le64(bits + off + 8 * i);
+      ir_mce_layer(bs, cond, low);
+      off += 256;
+    }
+  for (low = 4; low >= 0; low--)
+    {
+      for (i = 0; i < 32; i++)
+        cond[i] = ir_mce_load_le64(bits + off + 8 * i);
+      ir_mce_layer(bs, cond, low);
+      off += 256;
+    }
+  ir_mce_transpose(bs, bs);
+  for (low = 5; low >= 0; low--)
+    {
+      for (i = 0; i < 64; i++)
+        cond[i] = ir_mce_load_le32(bits + off + 4 * i);
+      ir_mce_transpose(tmp, cond);
+      memcpy(cond, tmp, sizeof(cond));
+      ir_mce_layer(bs, cond, low);
+      off += 256;
+    }
+  ir_mce_transpose(bs, bs);
+  for (i = 0; i < 64; i++)
+    ir_mce_store_le64(r + 8 * i, bs[i]);
+}
+static void
+ir_mce_apply_benes_13(uint8_t *r, const uint8_t *bits)
+{
+  uint64_t rv[128], rh[128], bv[64], bh[64];
+  int i, iter, off = 0;
+  for (i = 0; i < 64; i++)
+    {
+      rv[i] = ir_mce_load_le64(r + 16 * i);
+      rv[64 + i] = ir_mce_load_le64(r + 16 * i + 8);
+    }
+  ir_mce_transpose(rh, rv);
+  ir_mce_transpose(rh + 64, rv + 64);
+  for (iter = 0; iter < 7; iter++)
+    {
+      for (i = 0; i < 64; i++)
+        {
+          bv[i] = ir_mce_load_le64(bits + off);
+          off += 8;
+        }
+      ir_mce_transpose(bh, bv);
+      ir_mce_layer_ex(rh, bh, iter);
+    }
+  ir_mce_transpose(rv, rh);
+  ir_mce_transpose(rv + 64, rh + 64);
+  for (iter = 0; iter < 6; iter++)
+    {
+      for (i = 0; i < 64; i++)
+        {
+          bv[i] = ir_mce_load_le64(bits + off);
+          off += 8;
+        }
+      ir_mce_layer_in(rv, rv + 64, bv, iter);
+    }
+  for (iter = 4; iter >= 0; iter--)
+    {
+      for (i = 0; i < 64; i++)
+        {
+          bv[i] = ir_mce_load_le64(bits + off);
+          off += 8;
+        }
+      ir_mce_layer_in(rv, rv + 64, bv, iter);
+    }
+  ir_mce_transpose(rh, rv);
+  ir_mce_transpose(rh + 64, rv + 64);
+  for (iter = 6; iter >= 0; iter--)
+    {
+      for (i = 0; i < 64; i++)
+        {
+          bv[i] = ir_mce_load_le64(bits + off);
+          off += 8;
+        }
+      ir_mce_transpose(bh, bv);
+      ir_mce_layer_ex(rh, bh, iter);
+    }
+  ir_mce_transpose(rv, rh);
+  ir_mce_transpose(rv + 64, rh + 64);
+  for (i = 0; i < 64; i++)
+    {
+      ir_mce_store_le64(r + 16 * i, rv[i]);
+      ir_mce_store_le64(r + 16 * i + 8, rv[64 + i]);
+    }
+}
+static int
+ir_mce_bitrev16(int x)
+{
+  x = ((x & 0x00FF) << 8) | ((x & 0xFF00) >> 8);
+  x = ((x & 0x0F0F) << 4) | ((x & 0xF0F0) >> 4);
+  x = ((x & 0x3333) << 2) | ((x & 0xCCCC) >> 2);
+  x = ((x & 0x5555) << 1) | ((x & 0xAAAA) >> 1);
+  return x;
+}
+static void
+ir_mce_support_gen(cl_fixnum *s, int sys_n, int gfbits,
+                   const uint8_t *cond_bytes)
+{
+  uint8_t planes[13][1024];
+  int size = 1 << (gfbits - 3);
+  int i, j;
+  int limit = 1 << gfbits;
+  for (j = 0; j < gfbits; j++)
+    memset(planes[j], 0, (size_t) size);
+  for (i = 0; i < limit; i++)
+    {
+      int a = ir_mce_bitrev16(i) >> (16 - gfbits);
+      for (j = 0; j < gfbits; j++)
+        planes[j][i >> 3] |= (uint8_t) (((a >> j) & 1) << (i & 7));
+    }
+  for (j = 0; j < gfbits; j++)
+    {
+      if (gfbits == 12)
+        ir_mce_apply_benes_12(planes[j], cond_bytes);
+      else
+        ir_mce_apply_benes_13(planes[j], cond_bytes);
+    }
+  for (i = 0; i < sys_n; i++)
+    {
+      int v = 0;
+      for (j = gfbits - 1; j >= 0; j--)
+        v = (v << 1) | ((planes[j][i >> 3] >> (i & 7)) & 1);
+      s[i] = (cl_fixnum) v;
+    }
+}
+static int
+ir_mce_gf_mul(int a, int b, int bits,
+              const cl_fixnum *logtbl, const cl_fixnum *exptbl)
+{
+  int n = (1 << bits) - 1;
+  int s;
+  if (a == 0 || b == 0)
+    return 0;
+  s = (int) logtbl[a] + (int) logtbl[b];
+  if (s >= n)
+    s -= n;
+  return (int) exptbl[s];
+}
+static int
+ir_mce_gf_inv(int a, int bits,
+              const cl_fixnum *logtbl, const cl_fixnum *exptbl)
+{
+  int n = (1 << bits) - 1;
+  int e;
+  if (a == 0)
+    return 0;
+  e = n - (int) logtbl[a];
+  if (e >= n)
+    e -= n;
+  return (int) exptbl[e];
+}
+static int
+ir_mce_eval_one(const cl_fixnum *f, int t, int a, int bits,
+                const cl_fixnum *logtbl, const cl_fixnum *exptbl)
+{
+  int r = (int) f[t];
+  int i;
+  for (i = t - 1; i >= 0; i--)
+    r = ir_mce_gf_mul(r, a, bits, logtbl, exptbl) ^ (int) f[i];
+  return r;
+}
+static void
+ir_mce_root(cl_fixnum *out, const cl_fixnum *f, const cl_fixnum *l,
+            int n, int t, int bits,
+            const cl_fixnum *logtbl, const cl_fixnum *exptbl)
+{
+  int i;
+  for (i = 0; i < n; i++)
+    out[i] = (cl_fixnum) ir_mce_eval_one(f, t, (int) l[i], bits,
+                                         logtbl, exptbl);
+}
+static void
+ir_mce_synd(cl_fixnum *out, const cl_fixnum *f, const cl_fixnum *l,
+            const uint8_t *rbytes, int n, int t, int bits,
+            const cl_fixnum *logtbl, const cl_fixnum *exptbl)
+{
+  int i, j;
+  for (j = 0; j < 2 * t; j++)
+    out[j] = 0;
+  for (i = 0; i < n; i++)
+    {
+      int c = (rbytes[i >> 3] >> (i & 7)) & 1;
+      int e = ir_mce_eval_one(f, t, (int) l[i], bits, logtbl, exptbl);
+      int e_inv = ir_mce_gf_inv(ir_mce_gf_mul(e, e, bits, logtbl, exptbl),
+                                bits, logtbl, exptbl);
+      if (c)
+        {
+          for (j = 0; j < 2 * t; j++)
+            {
+              out[j] ^= (cl_fixnum) e_inv;
+              e_inv = ir_mce_gf_mul(e_inv, (int) l[i], bits,
+                                    logtbl, exptbl);
+            }
+        }
+    }
+}
+static uint8_t
+ir_mce_parity_byte(uint8_t b)
+{
+  b ^= b >> 4;
+  b ^= b >> 2;
+  b ^= b >> 1;
+  return b & 1;
+}
+static void
+ir_mce_syndrome_bytes(uint8_t *s, const uint8_t *pk, const uint8_t *e,
+                      int sys_n, int nrows, int rowbytes, int syndbytes)
+{
+  int nbytes = sys_n >> 3;
+  int offset = nbytes - rowbytes;
+  int tail = nrows & 7;
+  int id_pos[1024], row_pos[1024];
+  int n_id = 0, n_row = 0;
+  int i, j;
+  for (j = 0; j < nbytes; j++)
+    if (e[j] != 0)
+      {
+        if (j < offset)
+          id_pos[n_id++] = j;
+        else
+          row_pos[n_row++] = j;
+      }
+  for (i = 0; i < syndbytes; i++)
+    s[i] = 0;
+  if (tail == 0)
+    {
+      for (i = 0; i < nrows; i++)
+        {
+          uint8_t b = 0;
+          int q = i >> 3;
+          int base = i * rowbytes;
+          for (j = 0; j < n_id; j++)
+            if (id_pos[j] == q && ((e[q] >> (i & 7)) & 1))
+              b ^= 1;
+          for (j = 0; j < n_row; j++)
+            {
+              int pos = row_pos[j];
+              b ^= pk[base + (pos - offset)] & e[pos];
+            }
+          b = ir_mce_parity_byte(b);
+          s[q] |= (uint8_t) ((b & 1) << (i & 7));
+        }
+    }
+  else
+    {
+      for (i = 0; i < nrows; i++)
+        {
+          uint8_t b = 0;
+          int q = i >> 3;
+          int ib = 1 << (i & 7);
+          int base = i * rowbytes;
+          for (j = 0; j < n_id; j++)
+            if (id_pos[j] == q)
+              b ^= e[q] & ib;
+          for (j = 0; j < n_row; j++)
+            {
+              int pos = row_pos[j];
+              int m = pos - offset;
+              uint8_t rowbyte = (uint8_t)
+                (pk[base + m] << tail);
+              if (m > 0)
+                rowbyte = (uint8_t) (rowbyte |
+                                     (pk[base + m - 1] >> (8 - tail)));
+              if (pos == offset && q == offset)
+                rowbyte = (uint8_t) (rowbyte | ib);
+              b ^= rowbyte & e[pos];
+            }
+          b = ir_mce_parity_byte(b);
+          s[q] |= (uint8_t) ((b & 1) << (i & 7));
+        }
+    }
+}
+static void
+ir_mce_row_xor(uint64_t *dst, const uint64_t *src, int start, int end)
+{
+  int i;
+  for (i = start; i < end; i++)
+    dst[i] ^= src[i];
+}
+#endif
+")
+
+#+(and ecl (not ecl-bytecmp))
+(progn
+  (defun mce-support-gen-native (s sys-n gfbits cond)
+    (ffi:c-inline (s sys-n gfbits cond)
+                  (t :unsigned-int :unsigned-int t)
+                  :void
+                  "ir_mce_support_gen((#0)->array.self.fix, #1, #2, (#3)->array.self.b8);"
+                  :side-effects t)
+    (values))
+  (defun mce-root-native (out f l n tval bits logtbl exptbl)
+    (ffi:c-inline (out f l n tval bits logtbl exptbl)
+                  (t t t :unsigned-int :unsigned-int :unsigned-int t t)
+                  :void
+                  "ir_mce_root((#0)->array.self.fix, (#1)->array.self.fix, (#2)->array.self.fix, #3, #4, #5, (#6)->array.self.fix, (#7)->array.self.fix);"
+                  :side-effects t)
+    (values))
+  (defun mce-synd-native (out f l rbytes n tval bits logtbl exptbl)
+    (ffi:c-inline (out f l rbytes n tval bits logtbl exptbl)
+                  (t t t t :unsigned-int :unsigned-int :unsigned-int t t)
+                  :void
+                  "ir_mce_synd((#0)->array.self.fix, (#1)->array.self.fix, (#2)->array.self.fix, (#3)->array.self.b8, #4, #5, #6, (#7)->array.self.fix, (#8)->array.self.fix);"
+                  :side-effects t)
+    (values))
+  (defun mce-syndrome-bytes-native (s pk e sys-n nrows rowbytes syndbytes)
+    (ffi:c-inline (s pk e sys-n nrows rowbytes syndbytes)
+                  (t t t :unsigned-int :unsigned-int :unsigned-int :unsigned-int)
+                  :void
+                  "ir_mce_syndrome_bytes((#0)->array.self.b8, (#1)->array.self.b8, (#2)->array.self.b8, #3, #4, #5, #6);"
+                  :side-effects t)
+    (values))
+  (defun mce-row-xor-native (dst src start end)
+    (ffi:c-inline (dst src start end)
+                  (t t :unsigned-int :unsigned-int)
+                  :void
+                  "ir_mce_row_xor((#0)->array.self.b64, (#1)->array.self.b64, #2, #3);"
+                  :side-effects t)
+    (values)))
+
 
 ;;;
 ;;; Parameters: one struct per set, selected via *MCE-PARAMS*.
@@ -311,42 +760,44 @@
 Returns T on success, NIL when the matrix is not systematic."
   (declare (type (simple-array fixnum (*)) out f)
            (optimize (speed 3) (safety 0) (space 0) (debug 0)))
-  (let ((mat (make-array (list (1+ (mce-sys-t)) (mce-sys-t))
-                         :element-type 'fixnum :initial-element 0))
-        (prev (make-array (mce-sys-t) :element-type 'fixnum :initial-element 0))
-        (prod (make-array (mce-sys-t) :element-type 'fixnum :initial-element 0)))
-    (declare (type (simple-array fixnum (* *)) mat)
-             (type (simple-array fixnum (*)) prev prod))
-    (setf (aref mat 0 0) 1)
-    (dotimes (i (mce-sys-t))
-      (setf (aref mat 1 i) (aref f i)))
-    (loop for j from 2 to (mce-sys-t)
-          do (dotimes (i (mce-sys-t))
-               (setf (aref prev i) (aref mat (1- j) i)))
-             (mce-gf-poly-mul prod prev f)
-             (dotimes (i (mce-sys-t))
-               (setf (aref mat j i) (aref prod i))))
-    (dotimes (j (mce-sys-t))
-      (loop for k from (1+ j) below (mce-sys-t)
-            do (when (zerop (aref mat j j))
-                 (loop for c from j to (mce-sys-t)
-                       do (setf (aref mat c j)
-                                (logxor (aref mat c j) (aref mat c k))))))
-      (when (zerop (aref mat j j))
-        (return-from mce-genpoly nil))
-      (let ((inv (mce-gf-inv (aref mat j j))))
-        (loop for c from j to (mce-sys-t)
-              do (setf (aref mat c j) (mce-gf-mul (aref mat c j) inv)))
-        (dotimes (k (mce-sys-t))
-          (unless (= k j)
-            (let ((tt (aref mat j k)))
-              (loop for c from j to (mce-sys-t)
-                    do (setf (aref mat c k)
-                             (logxor (aref mat c k)
-                                     (mce-gf-mul (aref mat c j) tt)))))))))
-    (dotimes (i (mce-sys-t) out)
-      (setf (aref out i) (aref mat (mce-sys-t) i)))
-    t))
+  (let* ((n (mce-sys-t))
+         (mat (make-array (* (1+ n) n) :element-type 'fixnum
+                                             :initial-element 0))
+         (prev (make-array n :element-type 'fixnum :initial-element 0))
+         (prod (make-array n :element-type 'fixnum :initial-element 0)))
+    (declare (type fixnum n)
+             (type (simple-array fixnum (*)) mat prev prod))
+    (macrolet ((mat-ref (row col) `(aref mat (+ (* ,row n) ,col))))
+      (setf (mat-ref 0 0) 1)
+      (dotimes (i n)
+        (setf (mat-ref 1 i) (aref f i)))
+      (loop for j from 2 to n
+            do (dotimes (i n)
+                 (setf (aref prev i) (mat-ref (1- j) i)))
+               (mce-gf-poly-mul prod prev f)
+               (dotimes (i n)
+                 (setf (mat-ref j i) (aref prod i))))
+      (dotimes (j n)
+        (loop for k from (1+ j) below n
+              do (when (zerop (mat-ref j j))
+                   (loop for c from j to n
+                         do (setf (mat-ref c j)
+                                  (logxor (mat-ref c j) (mat-ref c k))))))
+        (when (zerop (mat-ref j j))
+          (return-from mce-genpoly nil))
+        (let ((inv (mce-gf-inv (mat-ref j j))))
+          (loop for c from j to n
+                do (setf (mat-ref c j) (mce-gf-mul (mat-ref c j) inv)))
+          (dotimes (k n)
+            (unless (= k j)
+              (let ((tt (mat-ref j k)))
+                (loop for c from j to n
+                      do (setf (mat-ref c k)
+                               (logxor (mat-ref c k)
+                                       (mce-gf-mul (mat-ref c j) tt)))))))))
+      (dotimes (i n out)
+        (setf (aref out i) (mat-ref n i)))
+      t)))
 
 
 ;;;
@@ -386,6 +837,14 @@ Returns T on success, NIL when the matrix is not systematic."
   "OUT[i] = F(L[i]) for every support element."
   (declare (type (simple-array fixnum (*)) out f l)
            (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (if (= (mce-gfbits) 12)
+        (mce-root-native out f l (mce-sys-n) (mce-sys-t) 12
+                         *mce-log12* *mce-exp12*)
+        (mce-root-native out f l (mce-sys-n) (mce-sys-t) 13
+                         *mce-log13* *mce-exp13*))
+    (return-from mce-root out))
   (dotimes (i (mce-sys-n) out)
     (setf (aref out i) (mce-eval f (aref l i)))))
 
@@ -394,6 +853,14 @@ Returns T on success, NIL when the matrix is not systematic."
   (declare (type (simple-array fixnum (*)) out f l)
            (type (simple-array (unsigned-byte 8) (*)) r-bytes)
            (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (if (= (mce-gfbits) 12)
+        (mce-synd-native out f l r-bytes (mce-sys-n) (mce-sys-t) 12
+                         *mce-log12* *mce-exp12*)
+        (mce-synd-native out f l r-bytes (mce-sys-n) (mce-sys-t) 13
+                         *mce-log13* *mce-exp13*))
+    (return-from mce-synd (values)))
   (let ((bytes r-bytes))
     (dotimes (j (* 2 (mce-sys-t)))
       (setf (aref out j) 0))
@@ -669,6 +1136,10 @@ Returns T on success, NIL when the matrix is not systematic."
 
 (defun mce-support-gen (s cond-bytes)
   "Support from condition bits (Benes sieve then bit interleave)."
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (mce-support-gen-native s (mce-sys-n) (mce-gfbits) cond-bytes)
+    (return-from mce-support-gen (values)))
   (let ((l (make-array (mce-gfbits) :element-type '(simple-array (unsigned-byte 8) (*))))
         (size (truncate (ash 1 (mce-gfbits)) 8)))
     (dotimes (i (mce-gfbits))
@@ -1050,6 +1521,10 @@ inner loop is worth vectorizing."
   (declare (type (simple-array (unsigned-byte 64) (*)) dst src)
            (type index start end)
            (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (mce-row-xor-native dst src start end)
+    (return-from mce-row-xor! (values)))
   #+(and sbcl x86-64 ironclad-unsafe-assembly)
   (if *mce-avx2-xor*
       (mce-xor-words-avx2 dst src start (- end start))
@@ -1404,6 +1879,11 @@ PIV is permutation-sized scratch/output. Returns T on success, NIL on failure."
 
 (defun mce-syndrome-bytes (s pk e)
   "Niederreiter syndrome S of error vector E under PK."
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (mce-syndrome-bytes-native s pk e (mce-sys-n) (mce-pk-nrows)
+                              (mce-pk-row-bytes) (mce-synd-bytes))
+    (return-from mce-syndrome-bytes (values)))
   (if (zerop (mod (mce-pk-nrows) 8))
       (mce-syndrome-bytes-aligned s pk e)
       (mce-syndrome-bytes-shifted s pk e)))

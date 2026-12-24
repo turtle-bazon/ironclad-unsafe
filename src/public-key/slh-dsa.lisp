@@ -11,6 +11,403 @@
 
 (in-package :crypto-unsafe)
 
+#+(and ecl (not ecl-bytecmp))
+(ffi:clines "#ifndef IRONCLAD_SLH_NATIVE
+#define IRONCLAD_SLH_NATIVE
+#include <string.h>
+#include <stdint.h>
+
+static const uint32_t ir_slh_k256[64] = {
+  0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+  0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+  0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+  0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+  0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+  0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+  0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+  0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
+};
+static const uint32_t ir_slh_iv256[8] = { 0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU, 0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U };
+static const uint64_t ir_slh_k512[80] = {
+  0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
+  0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
+  0xd807aa98a3030242ULL, 0x12835b0145706fbeULL, 0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
+  0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
+  0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+  0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
+  0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
+  0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL, 0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
+  0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
+  0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+  0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
+  0xd192e819d6ef5218ULL, 0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
+  0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL, 0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
+  0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
+  0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+  0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
+  0xca273eceea26619cULL, 0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
+  0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL, 0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
+  0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
+  0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL
+};
+static const uint64_t ir_slh_iv512[8] = { 0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL, 0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL };
+
+static uint32_t ir_slh_ror32(uint32_t x, int n)
+{
+  return (x >> n) | (x << (32 - n));
+}
+static uint64_t ir_slh_ror64(uint64_t x, int n)
+{
+  return (x >> n) | (x << (64 - n));
+}
+static uint64_t ir_slh_load64be(const uint8_t *p)
+{
+  uint64_t v = 0;
+  int i;
+  for (i = 0; i < 8; i++)
+    v = (v << 8) | (uint64_t) p[i];
+  return v;
+}
+static uint64_t ir_slh_load64le(const uint8_t *p)
+{
+  uint64_t v = 0;
+  int i;
+  for (i = 7; i >= 0; i--)
+    v = (v << 8) | (uint64_t) p[i];
+  return v;
+}
+static void ir_slh_sha256_compress(uint32_t h[8], const uint8_t block[64])
+{
+  uint32_t w[64];
+  uint32_t a, b, c, d, e, f, g, hh, t1, t2;
+  int i;
+  for (i = 0; i < 16; i++)
+    {
+      const uint8_t *p = block + 4 * i;
+      w[i] = ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16)
+        | ((uint32_t) p[2] << 8) | (uint32_t) p[3];
+    }
+  for (i = 16; i < 64; i++)
+    {
+      uint32_t s0 = ir_slh_ror32(w[i-15], 7) ^ ir_slh_ror32(w[i-15], 18) ^ (w[i-15] >> 3);
+      uint32_t s1 = ir_slh_ror32(w[i-2], 17) ^ ir_slh_ror32(w[i-2], 19) ^ (w[i-2] >> 10);
+      w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+  a = h[0]; b = h[1]; c = h[2]; d = h[3];
+  e = h[4]; f = h[5]; g = h[6]; hh = h[7];
+  for (i = 0; i < 64; i++)
+    {
+      uint32_t s1 = ir_slh_ror32(e, 6) ^ ir_slh_ror32(e, 11) ^ ir_slh_ror32(e, 25);
+      uint32_t ch = (e & f) ^ ((~e) & g);
+      uint32_t s0 = ir_slh_ror32(a, 2) ^ ir_slh_ror32(a, 13) ^ ir_slh_ror32(a, 22);
+      uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      t1 = hh + s1 + ch + ir_slh_k256[i] + w[i];
+      t2 = s0 + maj;
+      hh = g; g = f; f = e; e = d + t1;
+      d = c; c = b; b = a; a = t1 + t2;
+    }
+  h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+  h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+static void ir_slh_sha256_update(uint32_t h[8], uint8_t *buf, size_t *buflen,
+                                 uint64_t *total, const uint8_t *data, size_t len)
+{
+  size_t need = 64 - *buflen;
+  *total += (uint64_t) len;
+  if (*buflen > 0 && len >= need)
+    {
+      memcpy(buf + *buflen, data, need);
+      ir_slh_sha256_compress(h, buf);
+      data += need;
+      len -= need;
+      *buflen = 0;
+    }
+  while (len >= 64)
+    {
+      ir_slh_sha256_compress(h, data);
+      data += 64;
+      len -= 64;
+    }
+  if (len > 0)
+    {
+      memcpy(buf + *buflen, data, len);
+      *buflen += len;
+    }
+}
+static void ir_slh_sha256_final(uint32_t h[8], uint8_t *buf, size_t buflen,
+                                uint64_t total, uint8_t *out, int outlen)
+{
+  uint64_t bits = total * 8;
+  int i;
+  buf[buflen++] = 0x80;
+  if (buflen > 56)
+    {
+      while (buflen < 64)
+        buf[buflen++] = 0;
+      ir_slh_sha256_compress(h, buf);
+      buflen = 0;
+    }
+  while (buflen < 56)
+    buf[buflen++] = 0;
+  for (i = 0; i < 8; i++)
+    buf[56 + i] = (uint8_t) (bits >> (56 - 8 * i));
+  ir_slh_sha256_compress(h, buf);
+  for (i = 0; i < outlen && i < 32; i++)
+    out[i] = (uint8_t) (h[i >> 2] >> (24 - 8 * (i & 3)));
+}
+static void ir_slh_sha256_hash(uint8_t *out, int outlen,
+                               const uint8_t *pub, size_t publen,
+                               const uint8_t *addr, size_t addrlen,
+                               const uint8_t *data, size_t datalen)
+{
+  uint32_t h[8];
+  uint8_t buf[64];
+  uint8_t oblock[64];
+  size_t buflen = 0;
+  uint64_t total = 64;
+  int i;
+  memset(oblock, 0, sizeof(oblock));
+  if (publen > sizeof(oblock))
+    publen = sizeof(oblock);
+  memcpy(oblock, pub, publen);
+  for (i = 0; i < 8; i++)
+    h[i] = ir_slh_iv256[i];
+  ir_slh_sha256_compress(h, oblock);
+  ir_slh_sha256_update(h, buf, &buflen, &total, addr, addrlen);
+  ir_slh_sha256_update(h, buf, &buflen, &total, data, datalen);
+  ir_slh_sha256_final(h, buf, buflen, total, out, outlen);
+}
+static void ir_slh_sha512_compress(uint64_t h[8], const uint8_t block[128])
+{
+  uint64_t w[80];
+  uint64_t a, b, c, d, e, f, g, hh, t1, t2;
+  int i;
+  for (i = 0; i < 16; i++)
+    w[i] = ir_slh_load64be(block + 8 * i);
+  for (i = 16; i < 80; i++)
+    {
+      uint64_t s0 = ir_slh_ror64(w[i-15], 1) ^ ir_slh_ror64(w[i-15], 8) ^ (w[i-15] >> 7);
+      uint64_t s1 = ir_slh_ror64(w[i-2], 19) ^ ir_slh_ror64(w[i-2], 61) ^ (w[i-2] >> 6);
+      w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+  a = h[0]; b = h[1]; c = h[2]; d = h[3];
+  e = h[4]; f = h[5]; g = h[6]; hh = h[7];
+  for (i = 0; i < 80; i++)
+    {
+      uint64_t s1 = ir_slh_ror64(e, 14) ^ ir_slh_ror64(e, 18) ^ ir_slh_ror64(e, 41);
+      uint64_t ch = (e & f) ^ ((~e) & g);
+      uint64_t s0 = ir_slh_ror64(a, 28) ^ ir_slh_ror64(a, 34) ^ ir_slh_ror64(a, 39);
+      uint64_t maj = (a & b) ^ (a & c) ^ (b & c);
+      t1 = hh + s1 + ch + ir_slh_k512[i] + w[i];
+      t2 = s0 + maj;
+      hh = g; g = f; f = e; e = d + t1;
+      d = c; c = b; b = a; a = t1 + t2;
+    }
+  h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+  h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+static void ir_slh_sha512_update(uint64_t h[8], uint8_t *buf, size_t *buflen,
+                                 uint64_t *total, const uint8_t *data, size_t len)
+{
+  size_t need = 128 - *buflen;
+  *total += (uint64_t) len;
+  if (*buflen > 0 && len >= need)
+    {
+      memcpy(buf + *buflen, data, need);
+      ir_slh_sha512_compress(h, buf);
+      data += need;
+      len -= need;
+      *buflen = 0;
+    }
+  while (len >= 128)
+    {
+      ir_slh_sha512_compress(h, data);
+      data += 128;
+      len -= 128;
+    }
+  if (len > 0)
+    {
+      memcpy(buf + *buflen, data, len);
+      *buflen += len;
+    }
+}
+static void ir_slh_sha512_final(uint64_t h[8], uint8_t *buf, size_t buflen,
+                                uint64_t total, uint8_t *out, int outlen)
+{
+  uint64_t bits = total * 8;
+  int i;
+  buf[buflen++] = 0x80;
+  if (buflen > 112)
+    {
+      while (buflen < 128)
+        buf[buflen++] = 0;
+      ir_slh_sha512_compress(h, buf);
+      buflen = 0;
+    }
+  while (buflen < 112)
+    buf[buflen++] = 0;
+  for (i = 0; i < 8; i++)
+    buf[112 + i] = 0;
+  for (i = 0; i < 8; i++)
+    buf[120 + i] = (uint8_t) (bits >> (56 - 8 * i));
+  ir_slh_sha512_compress(h, buf);
+  for (i = 0; i < outlen && i < 64; i++)
+    out[i] = (uint8_t) (h[i >> 3] >> (56 - 8 * (i & 7)));
+}
+static void ir_slh_sha512_hash(uint8_t *out, int outlen,
+                               const uint8_t *pub, size_t publen,
+                               const uint8_t *addr, size_t addrlen,
+                               const uint8_t *data, size_t datalen)
+{
+  uint64_t h[8];
+  uint8_t buf[128];
+  uint8_t oblock[128];
+  size_t buflen = 0;
+  uint64_t total = 128;
+  int i;
+  memset(oblock, 0, sizeof(oblock));
+  if (publen > sizeof(oblock))
+    publen = sizeof(oblock);
+  memcpy(oblock, pub, publen);
+  for (i = 0; i < 8; i++)
+    h[i] = ir_slh_iv512[i];
+  ir_slh_sha512_compress(h, oblock);
+  ir_slh_sha512_update(h, buf, &buflen, &total, addr, addrlen);
+  ir_slh_sha512_update(h, buf, &buflen, &total, data, datalen);
+  ir_slh_sha512_final(h, buf, buflen, total, out, outlen);
+}
+
+static uint64_t ir_slh_rotl64(uint64_t x, int n)
+{
+  if (n == 0)
+    return x;
+  return (x << n) | (x >> (64 - n));
+}
+static void ir_slh_keccak_f1600(uint64_t *st)
+{
+  static const uint64_t rc[24] = {
+    0x0000000000000001ULL, 0x0000000000008082ULL,
+    0x800000000000808aULL, 0x8000000080008000ULL,
+    0x000000000000808bULL, 0x0000000080000001ULL,
+    0x8000000080008081ULL, 0x8000000000008009ULL,
+    0x000000000000008aULL, 0x0000000000000088ULL,
+    0x0000000080008009ULL, 0x000000008000000aULL,
+    0x000000008000808bULL, 0x800000000000008bULL,
+    0x8000000000008089ULL, 0x8000000000008003ULL,
+    0x8000000000008002ULL, 0x8000000000000080ULL,
+    0x000000000000800aULL, 0x800000008000000aULL,
+    0x8000000080008081ULL, 0x8000000000008080ULL,
+    0x0000000080000001ULL, 0x8000000080008008ULL
+  };
+  static const uint8_t rot[25] = {
+    0, 1, 62, 28, 27,
+    36, 44, 6, 55, 20,
+    3, 10, 43, 25, 39,
+    41, 45, 15, 21, 8,
+    18, 2, 61, 56, 14
+  };
+  uint64_t c[5], d[5], b[25];
+  int r, x, y;
+  for (r = 0; r < 24; r++)
+    {
+      for (x = 0; x < 5; x++)
+        c[x] = st[x] ^ st[x + 5] ^ st[x + 10] ^ st[x + 15] ^ st[x + 20];
+      for (x = 0; x < 5; x++)
+        d[x] = c[(x + 4) % 5] ^ ir_slh_rotl64(c[(x + 1) % 5], 1);
+      for (y = 0; y < 5; y++)
+        for (x = 0; x < 5; x++)
+          st[x + 5 * y] ^= d[x];
+      for (y = 0; y < 5; y++)
+        for (x = 0; x < 5; x++)
+          {
+            int nx = y;
+            int ny = (2 * x + 3 * y) % 5;
+            b[nx + 5 * ny] = ir_slh_rotl64(st[x + 5 * y], rot[x + 5 * y]);
+          }
+      for (y = 0; y < 5; y++)
+        for (x = 0; x < 5; x++)
+          st[x + 5 * y] = b[x + 5 * y]
+            ^ ((~b[(x + 1) % 5 + 5 * y]) & b[(x + 2) % 5 + 5 * y]);
+      st[0] ^= rc[r];
+    }
+}
+static void ir_slh_shake256_absorb_block(uint64_t st[25], uint8_t blk[136])
+{
+  int i;
+  for (i = 0; i < 17; i++)
+    st[i] ^= ir_slh_load64le(blk + 8 * i);
+  ir_slh_keccak_f1600(st);
+}
+static void ir_slh_shake256_hash(uint8_t *out, int outlen,
+                                 const uint8_t *pub, size_t publen,
+                                 const uint8_t *addr, size_t addrlen,
+                                 const uint8_t *data, size_t datalen)
+{
+  uint64_t st[25];
+  uint8_t blk[136];
+  size_t pos = 0;
+  int i;
+  const uint8_t *parts[3];
+  size_t lens[3];
+  int pi;
+  for (i = 0; i < 25; i++)
+    st[i] = 0;
+  memset(blk, 0, sizeof(blk));
+  parts[0] = pub; lens[0] = publen;
+  parts[1] = addr; lens[1] = addrlen;
+  parts[2] = data; lens[2] = datalen;
+  for (pi = 0; pi < 3; pi++)
+    {
+      size_t off = 0;
+      size_t len = lens[pi];
+      const uint8_t *p = parts[pi];
+      while (off < len)
+        {
+          size_t take = 136 - pos;
+          if (take > len - off)
+            take = len - off;
+          memcpy(blk + pos, p + off, take);
+          pos += take;
+          off += take;
+          if (pos == 136)
+            {
+              ir_slh_shake256_absorb_block(st, blk);
+              memset(blk, 0, sizeof(blk));
+              pos = 0;
+            }
+        }
+    }
+  blk[pos] ^= 0x1f;
+  blk[135] ^= 0x80;
+  ir_slh_shake256_absorb_block(st, blk);
+  for (i = 0; i < outlen && i < 136; i++)
+    out[i] = (uint8_t) (st[i >> 3] >> (8 * (i & 7)));
+}
+static void ir_slh_hash_seeded(uint8_t *out, int outlen,
+                               const uint8_t *pub, size_t publen,
+                               const uint8_t *addr, size_t addrlen,
+                               const uint8_t *data, size_t datalen,
+                               int family, int use512)
+{
+  if (family == 0)
+    ir_slh_shake256_hash(out, outlen, pub, publen, addr, addrlen, data, datalen);
+  else if (use512 && datalen > (size_t) outlen)
+    ir_slh_sha512_hash(out, outlen, pub, publen, addr, addrlen, data, datalen);
+  else
+    ir_slh_sha256_hash(out, outlen, pub, publen, addr, addrlen, data, datalen);
+}
+#endif
+")
+
+#+(and ecl (not ecl-bytecmp))
+(defun slh-hash-seeded-native (out data datalen addr addrlen pub n family use512)
+  (ffi:c-inline (out data datalen addr addrlen pub n family use512)
+                (t t :unsigned-int t :unsigned-int t :unsigned-int :unsigned-int :unsigned-int)
+                :void
+                "ir_slh_hash_seeded((#0)->array.self.b8, #6, (#5)->array.self.b8, #6, (#3)->array.self.b8, #4, (#1)->array.self.b8, #2, #7, #8);"
+                :side-effects t)
+  (values))
+
 
 ;;;
 ;;; Parameters.  All numeric per-set values live in a SLH-PARAMS struct
@@ -182,6 +579,13 @@ cached seeded prefix (no per-call prefix absorb or consing)."
   (let* ((n (slh-n))
          (family (slh-params-family *slh-params*))
          (scratch (slh-ctx-out64 ctx)))
+    #+(and ecl (not ecl-bytecmp))
+    (progn
+      (slh-hash-seeded-native out data (length data) addr (length addr)
+                              (slh-ctx-pub-seed ctx) n
+                              (if (eq family :shake) 0 1)
+                              (if (eq family :sha2-512) 1 0))
+      (return-from slh-thash out))
     (cond ((eq family :shake)
            (let ((d (slh-ctx-work-shake ctx)))
              (slh-shake-reset ctx d)
@@ -210,6 +614,15 @@ cached seeded prefix (no per-call prefix absorb or consing)."
 sk_seed. SHA2 families: SHA-256 continuing from the cached prefix."
   (let* ((n (slh-n))
          (out (make-array n :element-type '(unsigned-byte 8))))
+    #+(and ecl (not ecl-bytecmp))
+    (progn
+      (let ((family (slh-params-family *slh-params*)))
+        (slh-hash-seeded-native out (slh-ctx-sk-seed ctx) n
+                                addr (length addr)
+                                (slh-ctx-pub-seed ctx) n
+                                (if (eq family :shake) 0 1)
+                                (if (eq family :sha2-512) 1 0)))
+      (return-from slh-prf-addr out))
     (if (eq (slh-params-family *slh-params*) :shake)
         (let ((d (slh-ctx-work-shake ctx)))
           (slh-shake-reset ctx d)
@@ -572,8 +985,7 @@ must fill OUT[OUT-START, OUT-START+n)."
          (node (make-array (* 2 (slh-n)) :element-type '(unsigned-byte 8)
                            :initial-element 0))
          (hash-out (make-array (slh-n) :element-type '(unsigned-byte 8)
-                                :displaced-to current
-                                :displaced-index-offset (slh-n)))
+                                :initial-element 0))
          (max-idx (1- (ash 1 height)))
          (internal-idx-offset offset)
          (internal-idx 0)
@@ -615,6 +1027,7 @@ must fill OUT[OUT-START, OUT-START+n)."
               (replace node current
                        :start1 (slh-n) :start2 (slh-n) :end2 (* 2 (slh-n)))
               (slh-thash ctx hash-out node tree-addr)
+              (replace current hash-out :start1 (slh-n))
               (incf h)
               (setf internal-idx (ash internal-idx -1)
                     internal-leaf (ash internal-leaf -1))))

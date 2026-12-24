@@ -74,6 +74,9 @@ concrete SHA-256 state and the finalizer directly instead of the generic
 MAKE-DIGEST/PRODUCE-DIGEST pair; the finalizer may consume the state
 because it is fresh here."
   (declare (type (simple-array (unsigned-byte 8) (*)) octets))
+  #+(and ecl (not ecl-bytecmp))
+  (sha256-native-octets octets)
+  #-(and ecl (not ecl-bytecmp))
   (let ((d (%make-sha256-digest))
         (out (xmss-bytes 32)))
     (update-digest d octets)
@@ -119,7 +122,183 @@ because it is fresh here."
     (replace buf key :start1 +xmss-padding-len+)
     (replace buf inbytes :start1 (+ +xmss-padding-len+ +xmss-n+))
     (xmss-sha256-octets buf)))
+;;; ECL's Lisp-side buffer construction and XOR loop dominate XMSS tree
+;;; hashing even after SHA-256 itself runs in C.  Do each THASH call in C
+;;; as well, building the padded PRF inputs on the stack and feeding them
+;;; to a local SHA-256 compression helper.
+#+(and ecl (not ecl-bytecmp))
+(ffi:clines "
+#ifndef IRONCLAD_XMSS_THASH_NATIVE
+#define IRONCLAD_XMSS_THASH_NATIVE
+#define IRONCLAD_XSHA_ROTR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+static void
+ironclad_xsha256_compress(uint32_t *s, const uint8_t *b)
+{
+  static const uint32_t k[64] = {
+    0x428a2f98U,0x71374491U,0xb5c0fbcfU,0xe9b5dba5U,0x3956c25bU,0x59f111f1U,0x923f82a4U,0xab1c5ed5U,
+    0xd807aa98U,0x12835b01U,0x243185beU,0x550c7dc3U,0x72be5d74U,0x80deb1feU,0x9bdc06a7U,0xc19bf174U,
+    0xe49b69c1U,0xefbe4786U,0x0fc19dc6U,0x240ca1ccU,0x2de92c6fU,0x4a7484aaU,0x5cb0a9dcU,0x76f988daU,
+    0x983e5152U,0xa831c66dU,0xb00327c8U,0xbf597fc7U,0xc6e00bf3U,0xd5a79147U,0x06ca6351U,0x14292967U,
+    0x27b70a85U,0x2e1b2138U,0x4d2c6dfcU,0x53380d13U,0x650a7354U,0x766a0abbU,0x81c2c92eU,0x92722c85U,
+    0xa2bfe8a1U,0xa81a664bU,0xc24b8b70U,0xc76c51a3U,0xd192e819U,0xd6990624U,0xf40e3585U,0x106aa070U,
+    0x19a4c116U,0x1e376c08U,0x2748774cU,0x34b0bcb5U,0x391c0cb3U,0x4ed8aa4aU,0x5b9cca4fU,0x682e6ff3U,
+    0x748f82eeU,0x78a5636fU,0x84c87814U,0x8cc70208U,0x90befffaU,0xa4506cebU,0xbef9a3f7U,0xc67178f2U
+  };
+  uint32_t w[64], a, bb, c, d, e, f, g, h, s0, s1, S0, S1, ch, maj, t1, t2;
+  int i;
+  for (i = 0; i < 16; i++)
+    w[i] = ((uint32_t) b[4 * i] << 24)
+         | ((uint32_t) b[4 * i + 1] << 16)
+         | ((uint32_t) b[4 * i + 2] << 8)
+         | (uint32_t) b[4 * i + 3];
+  for (i = 16; i < 64; i++)
+    {
+      s0 = IRONCLAD_XSHA_ROTR(w[i - 15], 7)
+         ^ IRONCLAD_XSHA_ROTR(w[i - 15], 18)
+         ^ (w[i - 15] >> 3);
+      s1 = IRONCLAD_XSHA_ROTR(w[i - 2], 17)
+         ^ IRONCLAD_XSHA_ROTR(w[i - 2], 19)
+         ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+  a = s[0]; bb = s[1]; c = s[2]; d = s[3];
+  e = s[4]; f = s[5]; g = s[6]; h = s[7];
+  for (i = 0; i < 64; i++)
+    {
+      S1 = IRONCLAD_XSHA_ROTR(e, 6)
+         ^ IRONCLAD_XSHA_ROTR(e, 11)
+         ^ IRONCLAD_XSHA_ROTR(e, 25);
+      ch = (e & f) ^ ((~e) & g);
+      t1 = h + S1 + ch + k[i] + w[i];
+      S0 = IRONCLAD_XSHA_ROTR(a, 2)
+         ^ IRONCLAD_XSHA_ROTR(a, 13)
+         ^ IRONCLAD_XSHA_ROTR(a, 22);
+      maj = (a & bb) ^ (a & c) ^ (bb & c);
+      t2 = S0 + maj;
+      h = g; g = f; f = e; e = d + t1;
+      d = c; c = bb; bb = a; a = t1 + t2;
+    }
+  s[0] += a; s[1] += bb; s[2] += c; s[3] += d;
+  s[4] += e; s[5] += f; s[6] += g; s[7] += h;
+}
+static void
+ironclad_xsha256_digest(uint8_t *out, const uint8_t *msg, size_t len)
+{
+  uint32_t s[8] = {0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+                   0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U};
+  uint8_t block[64];
+  size_t rem;
+  uint64_t bits = (uint64_t) len * 8;
+  int i;
+  while (len >= 64)
+    {
+      ironclad_xsha256_compress(s, msg);
+      msg += 64;
+      len -= 64;
+    }
+  rem = len;
+  for (i = 0; i < 64; i++)
+    block[i] = 0;
+  for (i = 0; i < (int) rem; i++)
+    block[i] = msg[i];
+  block[rem] = 0x80;
+  if (rem >= 56)
+    {
+      ironclad_xsha256_compress(s, block);
+      for (i = 0; i < 64; i++)
+        block[i] = 0;
+    }
+  for (i = 0; i < 8; i++)
+    block[56 + i] = (uint8_t) (bits >> (56 - 8 * i));
+  ironclad_xsha256_compress(s, block);
+  for (i = 0; i < 8; i++)
+    {
+      out[4 * i] = (uint8_t) (s[i] >> 24);
+      out[4 * i + 1] = (uint8_t) (s[i] >> 16);
+      out[4 * i + 2] = (uint8_t) (s[i] >> 8);
+      out[4 * i + 3] = (uint8_t) s[i];
+    }
+}
+static void
+ironclad_xmss_thash_native(const uint8_t *pub, const uint32_t *aw,
+                           const uint8_t *in, uint8_t *out,
+                           int is_h, unsigned int pad_prf,
+                           unsigned int pad_f, unsigned int pad_h)
+{
+  uint8_t msg[128], h0[32], h1[32], h2[32];
+  int i;
+  for (i = 0; i < 32; i++)
+    msg[i] = 0;
+  msg[31] = (uint8_t) pad_prf;
+  for (i = 0; i < 32; i++)
+    msg[32 + i] = pub[i];
+  for (i = 0; i < 7; i++)
+    {
+      uint32_t w = aw[i];
+      msg[64 + 4 * i] = (uint8_t) (w >> 24);
+      msg[64 + 4 * i + 1] = (uint8_t) (w >> 16);
+      msg[64 + 4 * i + 2] = (uint8_t) (w >> 8);
+      msg[64 + 4 * i + 3] = (uint8_t) w;
+    }
+  msg[92] = msg[93] = msg[94] = msg[95] = 0;
+  ironclad_xsha256_digest(h0, msg, 96);
+  msg[95] = 1;
+  ironclad_xsha256_digest(h1, msg, 96);
+  if (is_h)
+    {
+      msg[95] = 2;
+      ironclad_xsha256_digest(h2, msg, 96);
+      for (i = 0; i < 32; i++)
+        msg[i] = 0;
+      msg[31] = (uint8_t) pad_h;
+      for (i = 0; i < 32; i++)
+        msg[32 + i] = h0[i];
+      for (i = 0; i < 32; i++)
+        msg[64 + i] = in[i] ^ h1[i];
+      for (i = 0; i < 32; i++)
+        msg[96 + i] = in[32 + i] ^ h2[i];
+      ironclad_xsha256_digest(out, msg, 128);
+    }
+  else
+    {
+      for (i = 0; i < 32; i++)
+        msg[i] = 0;
+      msg[31] = (uint8_t) pad_f;
+      for (i = 0; i < 32; i++)
+        msg[32 + i] = h0[i];
+      for (i = 0; i < 32; i++)
+        msg[64 + i] = in[i] ^ h1[i];
+      ironclad_xsha256_digest(out, msg, 96);
+    }
+}
+#endif
+")
+
+#+(and ecl (not ecl-bytecmp))
+(defun xmss-thash-native (pub-seed addr in is-h)
+  (declare (type (simple-array (unsigned-byte 8) (*)) pub-seed)
+           (type simple-vector addr)
+           (type (simple-array (unsigned-byte 8) (*)) in))
+  (let ((out (xmss-bytes 32)))
+    (ffi:c-inline (pub-seed addr in out (if is-h 1 0)
+                            +xmss-pad-prf+ +xmss-pad-f+ +xmss-pad-h+)
+                  (t t t t :unsigned-int :unsigned-int :unsigned-int :unsigned-int)
+                  :void
+                  "{
+uint32_t aw[8];
+int i;
+for (i = 0; i < 8; i++)
+  aw[i] = (uint32_t) ecl_fixnum((#1)->vector.self.t[i]);
+ironclad_xmss_thash_native((#0)->array.self.b8, aw, (#2)->array.self.b8,
+                           (#3)->array.self.b8, #4, #5, #6, #7);
+}"
+                  :side-effects t)
+    out))
+
 (defun xmss-thash (pub-seed addr in is-h)
+  #+(and ecl (not ecl-bytecmp))
+  (xmss-thash-native pub-seed addr in is-h)
+  #-(and ecl (not ecl-bytecmp))
   (if is-h
       (let* ((buf (xmss-bytes (+ +xmss-padding-len+ (* 3 +xmss-n+))))
              (bitmask (xmss-bytes (* 2 +xmss-n+)))

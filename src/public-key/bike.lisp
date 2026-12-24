@@ -6,6 +6,274 @@
 
 (in-package :crypto-unsafe)
 
+#+(and ecl (not ecl-bytecmp))
+(ffi:clines "
+#ifndef IRONCLAD_BIKE_NATIVE
+#define IRONCLAD_BIKE_NATIVE
+#include <string.h>
+#include <stdint.h>
+static void
+ir_bike_clmul64(uint64_t a, uint64_t b, uint64_t *lo, uint64_t *hi)
+{
+  uint64_t rl = 0, rh = 0;
+  uint64_t cur_lo = a, cur_hi = 0;
+  int i;
+  for (i = 0; i < 64; i++)
+    {
+      uint64_t m = (uint64_t) 0 - (b & 1);
+      rl ^= cur_lo & m;
+      rh ^= cur_hi & m;
+      cur_hi = (cur_hi << 1) | (cur_lo >> 63);
+      cur_lo <<= 1;
+      b >>= 1;
+    }
+  *lo = rl;
+  *hi = rh;
+}
+static void
+ir_bike_gf2x_reduce(uint64_t *c, const uint64_t *prod, int rq, int pad,
+                    int lead, int trail)
+{
+  uint64_t last_mask = (lead >= 64) ? ~(uint64_t) 0
+                                    : (((uint64_t) 1 << lead) - 1);
+  int i;
+  for (i = 0; i < rq; i++)
+    c[i] = prod[i] ^ (prod[i + rq] << trail) ^ (prod[i + rq - 1] >> lead);
+  c[rq - 1] &= last_mask;
+  for (i = rq; i < pad; i++)
+    c[i] = 0;
+}
+static void
+ir_bike_gf2x_mul(uint64_t *c, const uint64_t *a, const uint64_t *b,
+                 int rq, int pad, int lead, int trail)
+{
+  uint64_t prod[2048];
+  int i, j;
+  memset(prod, 0, (size_t) (2 * rq) * sizeof(uint64_t));
+  for (i = 0; i < rq; i++)
+    {
+      uint64_t ai = a[i];
+      for (j = 0; j < rq; j++)
+        {
+          uint64_t lo, hi;
+          ir_bike_clmul64(ai, b[j], &lo, &hi);
+          prod[i + j] ^= lo;
+          prod[i + j + 1] ^= hi;
+        }
+    }
+  ir_bike_gf2x_reduce(c, prod, rq, pad, lead, trail);
+}
+static void
+ir_bike_gf2x_sqr_mod(uint64_t *c, const uint64_t *a,
+                     int rq, int pad, int lead, int trail)
+{
+  uint64_t prod[2048];
+  int i;
+  memset(prod, 0, (size_t) (2 * rq) * sizeof(uint64_t));
+  for (i = 0; i < rq; i++)
+    {
+      uint64_t lo, hi;
+      ir_bike_clmul64(a[i], a[i], &lo, &hi);
+      prod[2 * i] ^= lo;
+      prod[2 * i + 1] ^= hi;
+    }
+  ir_bike_gf2x_reduce(c, prod, rq, pad, lead, trail);
+}
+static void
+ir_bike_gf2x_ksqr(uint64_t *c, const uint64_t *a, int rq, int pad,
+                  int rbits, int lparam)
+{
+  int idx;
+  int pos = 0;
+  memset(c, 0, (size_t) pad * sizeof(uint64_t));
+  for (idx = 0; idx < rbits; idx++)
+    {
+      uint64_t bit = (a[pos >> 6] >> (pos & 63)) & 1;
+      c[idx >> 6] |= bit << (idx & 63);
+      pos += lparam;
+      if (pos >= rbits)
+        pos -= rbits;
+    }
+}
+static void
+ir_bike_gf2x_add(uint64_t *c, const uint64_t *a, const uint64_t *b, int n)
+{
+  int i;
+  for (i = 0; i < n; i++)
+    c[i] = a[i] ^ b[i];
+}
+static void
+ir_bike_syndrome_dup(uint64_t *s, int rq, int lead, int trail)
+{
+  uint64_t last_mask = (lead >= 64) ? ~(uint64_t) 0
+                                    : (((uint64_t) 1 << lead) - 1);
+  int i;
+  s[rq - 1] = (s[0] << lead) | (s[rq - 1] & last_mask);
+  for (i = 0; i < 2 * rq - 1; i++)
+    s[rq + i] = (s[i] >> trail) | (s[i + 1] << lead);
+}
+static void
+ir_bike_bit_sliced_adder(uint64_t *slice, uint64_t *rot, int rq)
+{
+  int i;
+  for (i = 0; i < rq; i++)
+    {
+      uint64_t a = slice[i];
+      uint64_t b = rot[i];
+      slice[i] = a ^ b;
+      rot[i] = a & b;
+    }
+}
+static void
+ir_bike_slice_subtract(uint64_t *slice, uint64_t *br, int rq, int bit)
+{
+  uint64_t lsb = (uint64_t) 0 - (uint64_t) (bit & 1);
+  uint64_t ones = ~(uint64_t) 0;
+  int i;
+  for (i = 0; i < rq; i++)
+    {
+      uint64_t a = slice[i];
+      uint64_t nbr = br[i];
+      uint64_t na = a ^ ones;
+      uint64_t nnbr = nbr ^ ones;
+      uint64_t t1 = na & lsb & nnbr;
+      uint64_t t2 = (na | lsb) & nbr;
+      slice[i] = a ^ lsb ^ nbr;
+      br[i] = t1 | t2;
+    }
+}
+static void
+ir_bike_rotate_right(uint64_t *out, const uint64_t *inn, int rq, int bits)
+{
+  int qw = bits >> 6;
+  int b = bits & 63;
+  int i;
+  for (i = 0; i < rq; i++)
+    {
+      uint64_t lo = inn[i + qw];
+      if (b == 0)
+        out[i] = lo;
+      else
+        out[i] = (lo >> b) | (inn[i + qw + 1] << (64 - b));
+    }
+}
+static void
+ir_bike_secure_set_bits(uint64_t *r, int nwords, int first_pos,
+                        const uint32_t *wlist, int wsize)
+{
+  int i, j;
+  for (i = 0; i < nwords; i++)
+    {
+      uint64_t val = 0;
+      for (j = 0; j < wsize; j++)
+        {
+          int w = (int) wlist[j] - first_pos;
+          if (w >= 0 && (w >> 6) == i)
+            val |= (uint64_t) 1 << (w & 63);
+        }
+      r[i] = val;
+    }
+}
+static void
+ir_bike_bytes_to_words(uint64_t *words, const uint8_t *bytes,
+                       int nbytes, int pad)
+{
+  int i;
+  for (i = 0; i < pad; i++)
+    words[i] = 0;
+  for (i = 0; i < nbytes; i++)
+    words[i >> 3] |= (uint64_t) bytes[i] << ((i & 7) * 8);
+}
+static void
+ir_bike_words_to_bytes(uint8_t *out, const uint64_t *words, int nbytes)
+{
+  int i;
+  for (i = 0; i < nbytes; i++)
+    out[i] = (uint8_t) (words[i >> 3] >> ((i & 7) * 8));
+}
+#endif
+")
+
+#+(and ecl (not ecl-bytecmp))
+(progn
+  (defun bike-gf2x-mul-native (c a b rq pad lead trail)
+    (ffi:c-inline (c a b rq pad lead trail)
+                  (t t t :unsigned-int :unsigned-int :unsigned-int :unsigned-int)
+                  :void
+                  "ir_bike_gf2x_mul((#0)->array.self.b64, (#1)->array.self.b64, (#2)->array.self.b64, #3, #4, #5, #6);"
+                  :side-effects t)
+    (values))
+  (defun bike-gf2x-sqr-mod-native (c a rq pad lead trail)
+    (ffi:c-inline (c a rq pad lead trail)
+                  (t t :unsigned-int :unsigned-int :unsigned-int :unsigned-int)
+                  :void
+                  "ir_bike_gf2x_sqr_mod((#0)->array.self.b64, (#1)->array.self.b64, #2, #3, #4, #5);"
+                  :side-effects t)
+    (values))
+  (defun bike-gf2x-ksqr-native (c a rq pad rbits lparam)
+    (ffi:c-inline (c a rq pad rbits lparam)
+                  (t t :unsigned-int :unsigned-int :unsigned-int :unsigned-int)
+                  :void
+                  "ir_bike_gf2x_ksqr((#0)->array.self.b64, (#1)->array.self.b64, #2, #3, #4, #5);"
+                  :side-effects t)
+    (values))
+  (defun bike-gf2x-add-native (c a b n)
+    (ffi:c-inline (c a b n)
+                  (t t t :unsigned-int)
+                  :void
+                  "ir_bike_gf2x_add((#0)->array.self.b64, (#1)->array.self.b64, (#2)->array.self.b64, #3);"
+                  :side-effects t)
+    (values))
+  (defun bike-syndrome-dup-native (s rq lead trail)
+    (ffi:c-inline (s rq lead trail)
+                  (t :unsigned-int :unsigned-int :unsigned-int)
+                  :void
+                  "ir_bike_syndrome_dup((#0)->array.self.b64, #1, #2, #3);"
+                  :side-effects t)
+    (values))
+  (defun bike-bit-sliced-adder-native (slice rot rq)
+    (ffi:c-inline (slice rot rq)
+                  (t t :unsigned-int)
+                  :void
+                  "ir_bike_bit_sliced_adder((#0)->array.self.b64, (#1)->array.self.b64, #2);"
+                  :side-effects t)
+    (values))
+  (defun bike-slice-subtract-native (slice br rq bit)
+    (ffi:c-inline (slice br rq bit)
+                  (t t :unsigned-int :unsigned-int)
+                  :void
+                  "ir_bike_slice_subtract((#0)->array.self.b64, (#1)->array.self.b64, #2, #3);"
+                  :side-effects t)
+    (values))
+  (defun bike-rotate-right-native (out inn rq bits)
+    (ffi:c-inline (out inn rq bits)
+                  (t t :unsigned-int :unsigned-int)
+                  :void
+                  "ir_bike_rotate_right((#0)->array.self.b64, (#1)->array.self.b64, #2, #3);"
+                  :side-effects t)
+    (values))
+  (defun bike-secure-set-bits-native (r nwords first-pos wlist wsize)
+    (ffi:c-inline (r nwords first-pos wlist wsize)
+                  (t :unsigned-int :unsigned-int t :unsigned-int)
+                  :void
+                  "ir_bike_secure_set_bits((#0)->array.self.b64, #1, #2, (#3)->array.self.b32, #4);"
+                  :side-effects t)
+    (values))
+  (defun bike-bytes-to-words-native (words bytes nbytes pad)
+    (ffi:c-inline (words bytes nbytes pad)
+                  (t t :unsigned-int :unsigned-int)
+                  :void
+                  "ir_bike_bytes_to_words((#0)->array.self.b64, (#1)->array.self.b8, #2, #3);"
+                  :side-effects t)
+    (values))
+  (defun bike-words-to-bytes-native (out words nbytes)
+    (ffi:c-inline (out words nbytes)
+                  (t t :unsigned-int)
+                  :void
+                  "ir_bike_words_to_bytes((#0)->array.self.b8, (#1)->array.self.b64, #2);"
+                  :side-effects t)
+    (values)))
+
 
 ;;;
 ;;; Parameters: one struct per level, selected via *BIKE-PARAMS*.
@@ -258,6 +526,11 @@ independent of the operands."
 (defun bike-gf2x-mul (c a b)
   (declare (type (simple-array (unsigned-byte 64) (*)) c a b)
            (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (bike-gf2x-mul-native c a b (bike-r-qwords) (bike-r-padded-qwords)
+                          (bike-last-qword-lead) (bike-last-qword-trail))
+    (return-from bike-gf2x-mul (values)))
   (let ((tmp (bike-u64vec (* 2 (bike-r-padded-qwords)))))
     (bike-gf2x-mul-raw tmp a b)
     (bike-gf2x-red c tmp)
@@ -280,6 +553,11 @@ independent of the operands."
   (declare (type (simple-array (unsigned-byte 64) (*)) c a)
            (type fixnum l-param)
            (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (bike-gf2x-ksqr-native c a (bike-r-qwords) (bike-r-padded-qwords)
+                           (bike-r-bits) l-param)
+    (return-from bike-gf2x-ksqr (values)))
   (let ((r (bike-r-bits)))
     (declare (type fixnum r))
     (dotimes (i (bike-r-padded-qwords))
@@ -297,6 +575,11 @@ independent of the operands."
     (values)))
 
 (defun bike-gf2x-sqr-mod (c a)
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (bike-gf2x-sqr-mod-native c a (bike-r-qwords) (bike-r-padded-qwords)
+                              (bike-last-qword-lead) (bike-last-qword-trail))
+    (return-from bike-gf2x-sqr-mod (values)))
   (let ((tmp (bike-gf2x-sqr c a)))
     (bike-gf2x-red c tmp)
     (values)))
@@ -421,6 +704,11 @@ independent of the operands."
   (values))
 
 (defun bike-secure-set-bits (r first-pos wlist w-size)
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (bike-secure-set-bits-native r (bike-r-padded-qwords)
+                                 first-pos wlist w-size)
+    (return-from bike-secure-set-bits (values)))
   (let ((nwords (bike-r-padded-qwords)))
     (let ((pos-qw (make-array w-size :element-type '(unsigned-byte 32))))
       (let ((pos-bit (make-array w-size :element-type '(unsigned-byte 64))))
@@ -505,6 +793,12 @@ independent of the operands."
 (defun bike-syndrome-dup (s)
   (declare (type (simple-array (unsigned-byte 64) (*)) s)
            (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (bike-syndrome-dup-native s (bike-r-qwords)
+                              (bike-last-qword-lead)
+                              (bike-last-qword-trail))
+    (return-from bike-syndrome-dup (values)))
   (let ((rq (bike-r-qwords))
         (lead (bike-last-qword-lead))
         (trail (bike-last-qword-trail))
@@ -567,6 +861,10 @@ independent of the operands."
   (declare (type (simple-array (unsigned-byte 64) (*)) out inn)
            (type fixnum bitscount)
            (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (bike-rotate-right-native out inn (bike-r-qwords) bitscount)
+    (return-from bike-rotate-right (values)))
   (bike-rotr-big out inn (ash bitscount -6))
   (bike-rotr-small out out (logand bitscount 63))
   (values))
@@ -577,6 +875,12 @@ independent of the operands."
            (type (simple-array (unsigned-byte 64) (*)) rotated)
            (type fixnum num-slices)
            (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (let ((rq (bike-r-qwords)))
+      (dotimes (j num-slices)
+        (bike-bit-sliced-adder-native (aref upc j) rotated rq)))
+    (return-from bike-bit-sliced-adder (values)))
   (let ((rq (bike-r-qwords)))
     (declare (type fixnum rq))
     (dotimes (j num-slices)
@@ -592,6 +896,15 @@ independent of the operands."
   (declare (type simple-vector upc)
            (type (unsigned-byte 64) threshold)
            (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (let ((rq (bike-r-qwords))
+          (nslices (length upc))
+          (br (bike-u64vec (bike-r-qwords))))
+      (dotimes (j nslices)
+        (bike-slice-subtract-native
+         (aref upc j) br rq (logand (ash threshold (- j)) 1))))
+    (return-from bike-slice-subtract (values)))
   (let ((rq (bike-r-qwords))
         (nslices (length upc))
         (br (bike-u64vec (bike-r-qwords)))
@@ -695,6 +1008,10 @@ independent of the operands."
   (declare (type (simple-array (unsigned-byte 64) (*)) c a b)
            (type fixnum n)
            (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (bike-gf2x-add-native c a b n)
+    (return-from bike-gf2x-add c))
   (dotimes (i n c)
     (setf (aref c i) (logxor (aref a i) (aref b i)))))
 
@@ -836,6 +1153,10 @@ independent of the operands."
   (values))
 
 (defun bike-bytes-to-words (words bytes nbytes)
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (bike-bytes-to-words-native words bytes nbytes (bike-r-padded-qwords))
+    (return-from bike-bytes-to-words (values)))
   (dotimes (i (bike-r-padded-qwords))
     (setf (aref words i) 0))
   (dotimes (i nbytes)
@@ -907,6 +1228,10 @@ independent of the operands."
     (subseq (ironclad-unsafe:produce-digest d) 0 outlen)))
 
 (defun bike-words-to-bytes (out words nbytes)
+  #+(and ecl (not ecl-bytecmp))
+  (progn
+    (bike-words-to-bytes-native out words nbytes)
+    (return-from bike-words-to-bytes (values)))
   (dotimes (i nbytes)
     (setf (aref out i) (ldb (byte 8 (* (mod i 8) 8)) (aref words (ash i -3)))))
   (values))
