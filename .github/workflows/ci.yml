@@ -67,7 +67,7 @@ jobs:
 
       - name: Run tests
         shell: bash
-        run: ros -e '(push (uiop:getcwd) asdf:*central-registry*)' -e '(pushnew (merge-pathnames "common-lisp/" (user-homedir-pathname)) asdf:*central-registry*)' -e '(setf *debugger-hook* (lambda (c h) (declare (ignore h)) (let ((r (find-restart (quote continue) c))) (if (and r (search "overwriting old FUN-INFO" (princ-to-string c))) (invoke-restart r) (progn (format *error-output* "~&~A~%" c) (uiop:print-condition-backtrace c :stream *error-output*) (uiop:quit -1))))))' -e '(when (plusp (length (or (uiop:getenv "READTABLE_CASE_INVERT") ""))) (format t "changing readtable-case to :invert~%") (setq *readtable* (let ((rt (copy-readtable))) (setf (readtable-case rt) :invert) rt)))' -e '(ql:quickload "ironclad-unsafe/tests")' -e '(unless (rt:do-tests) (uiop:quit -1))'
+        run: ros -e '(push (uiop:getcwd) asdf:*central-registry*)' -e '(pushnew (merge-pathnames "common-lisp/" (user-homedir-pathname)) asdf:*central-registry*)' -e '(setf *debugger-hook* (lambda (c h) (declare (ignore h)) (let ((r (find-restart (quote continue) c))) (if (and r (search "overwriting old FUN-INFO" (princ-to-string c))) (invoke-restart r) (progn (format *error-output* "~&~A~%" c) (uiop:print-condition-backtrace c :stream *error-output*) (uiop:quit -1))))))' -e '(when (plusp (length (or (uiop:getenv "READTABLE_CASE_INVERT") ""))) (format t "changing readtable-case to :invert~%") (setq *readtable* (let ((rt (copy-readtable))) (setf (readtable-case rt) :invert) rt)))' -e '(when (member :ecl-bytecmp *features*) (funcall (find-symbol "INSTALL-C-COMPILER" :ext)))' -e '(ql:quickload "ironclad-unsafe/tests")' -e '(unless (rt:do-tests) (uiop:quit -1))'
 
   windows:
     name: Windows (${{ matrix.lisp }})
@@ -208,8 +208,12 @@ jobs:
             ccl) LISP_FLAGS="-n --batch" ;;
             ecl) LISP_FLAGS="--norc" ;;
           esac
+          # The Windows ECL build defaults to the bytecode compiler, which
+          # leaves Ironclad's C-inline paths disabled and makes the XMSS/LMS
+          # tests impractically slow. Switch to the C compiler when active.
           "$LISP_BIN" $LISP_FLAGS --load "$QUICKLISP_SETUP" \
             --eval '(setf ql:*local-project-directories* nil)' \
+            --eval '(when (member :ecl-bytecmp *features*) (funcall (find-symbol "INSTALL-C-COMPILER" :ext)))' \
             --eval '(setf *debugger-hook* (lambda (condition hook) (declare (ignore hook)) (format *error-output* "~&~A~%" condition) (uiop:quit -1)))' \
             --eval "(asdf:initialize-source-registry (list :source-registry (list :tree \"$WIN_ROOT/\") :inherit-configuration))" \
             --eval '(ql:quickload "ironclad-unsafe/tests")' \
@@ -275,6 +279,7 @@ jobs:
             esac
             "$LISP_BIN" $LISP_FLAGS --load "$HOME/quicklisp/setup.lisp" \
               --eval '(setf ql:*local-project-directories* nil)' \
+              --eval '(when (member :ecl-bytecmp *features*) (funcall (find-symbol "INSTALL-C-COMPILER" :ext)))' \
               --eval '(setf *debugger-hook* (lambda (condition hook) (declare (ignore hook)) (format *error-output* "~&~A~%" condition) (uiop:quit -1)))' \
               --eval "(asdf:initialize-source-registry (list :source-registry (list :tree \"$ROOT/\") :inherit-configuration))" \
               --eval '(ql:quickload "ironclad-unsafe/tests")' \
