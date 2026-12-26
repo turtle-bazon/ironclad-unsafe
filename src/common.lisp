@@ -77,6 +77,11 @@
 (defun ub16ref/le (vector offset)
   (declare (type simple-octet-vector vector)
            (type index offset))
+  #+allegro
+  (declare (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+allegro
+  (logior (aref vector offset)
+          (ash (aref vector (1+ offset)) 8))
   #+ccl
   (ccl::%little-endian-u8-ref-u16 vector offset)
 
@@ -91,7 +96,7 @@
   #+(and sbcl little-endian)
   (sb-sys:sap-ref-16 (sb-sys:vector-sap vector) offset)
 
-  #-(or ccl
+  #-(or allegro ccl
         (and ecl ironclad-unsafe-assembly little-endian)
         (and sbcl little-endian))
   (dpb (aref vector (1+ offset))
@@ -102,6 +107,11 @@
   (declare (type (unsigned-byte 16) value)
            (type simple-octet-vector vector)
            (type index offset))
+  #+allegro
+  (declare (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+allegro
+  (setf (aref vector offset) (logand value #xff)
+        (aref vector (1+ offset)) (ldb (byte 8 8) value))
   #+ccl
   (setf (ccl::%little-endian-u8-ref-u16 vector offset) value)
 
@@ -115,7 +125,7 @@
   #+(and sbcl little-endian)
   (setf (sb-sys:sap-ref-16 (sb-sys:vector-sap vector) offset) value)
 
-  #-(or ccl
+  #-(or allegro ccl
         (and ecl ironclad-unsafe-assembly little-endian)
         (and sbcl little-endian))
   (setf (aref vector offset) (logand value #xff)
@@ -126,13 +136,18 @@
 (defun ub16ref/be (vector offset)
   (declare (type simple-octet-vector vector)
            (type index offset))
+  #+allegro
+  (declare (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+allegro
+  (logior (ash (aref vector offset) 8)
+          (aref vector (1+ offset)))
   #+ccl
   (ccl::%big-endian-u8-ref-u16 vector offset)
 
   #+(and sbcl big-endian)
   (sb-sys:sap-ref-16 (sb-sys:vector-sap vector) offset)
 
-  #-(or ccl (and sbcl big-endian))
+  #-(or allegro ccl (and sbcl big-endian))
   (dpb (aref vector offset)
        (byte 8 8)
        (aref vector (1+ offset))))
@@ -141,13 +156,18 @@
   (declare (type (unsigned-byte 16) value)
            (type simple-octet-vector vector)
            (type index offset))
+  #+allegro
+  (declare (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+allegro
+  (setf (aref vector (1+ offset)) (logand value #xff)
+        (aref vector offset) (ldb (byte 8 8) value))
   #+ccl
   (setf (ccl::%big-endian-u8-ref-u16 vector offset) value)
 
   #+(and sbcl big-endian)
   (setf (sb-sys:sap-ref-16 (sb-sys:vector-sap vector) offset) value)
 
-  #-(or ccl (and sbcl big-endian))
+  #-(or allegro ccl (and sbcl big-endian))
   (setf (aref vector (1+ offset)) (logand value #xff)
         (aref vector offset) (ldb (byte 8 8) value))
 
@@ -156,6 +176,13 @@
 (defun ub32ref/le (vector offset)
   (declare (type simple-octet-vector vector)
            (type index offset))
+  #+allegro
+  (declare (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+allegro
+  (logior (aref vector offset)
+          (ash (aref vector (+ offset 1)) 8)
+          (ash (aref vector (+ offset 2)) 16)
+          (ash (aref vector (+ offset 3)) 24))
   #+(and ccl ironclad-unsafe-assembly x86-64)
   (%ub32ref/le vector offset)
 
@@ -170,7 +197,8 @@
   #+(and sbcl little-endian)
   (sb-sys:sap-ref-32 (sb-sys:vector-sap vector) offset)
 
-  #-(or (and ccl ironclad-unsafe-assembly x86-64)
+  #-(or allegro
+        (and ccl ironclad-unsafe-assembly x86-64)
         (and ecl ironclad-unsafe-assembly little-endian)
         (and sbcl little-endian))
   (dpb (ub16ref/le vector (+ offset 2))
@@ -181,6 +209,13 @@
   (declare (type (unsigned-byte 32) value)
            (type simple-octet-vector vector)
            (type index offset))
+  #+allegro
+  (declare (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+allegro
+  (setf (aref vector offset) (logand value #xff)
+        (aref vector (+ offset 1)) (ldb (byte 8 8) value)
+        (aref vector (+ offset 2)) (ldb (byte 8 16) value)
+        (aref vector (+ offset 3)) (ldb (byte 8 24) value))
   #+(and ccl ironclad-unsafe-assembly x86-64)
   (%ub32set/le value vector offset)
 
@@ -194,7 +229,8 @@
   #+(and sbcl little-endian)
   (setf (sb-sys:sap-ref-32 (sb-sys:vector-sap vector) offset) value)
 
-  #-(or (and ccl ironclad-unsafe-assembly x86-64)
+  #-(or allegro
+        (and ccl ironclad-unsafe-assembly x86-64)
         (and ecl ironclad-unsafe-assembly little-endian)
         (and sbcl little-endian))
   (setf (ub16ref/le vector offset) (logand value #xffff)
@@ -205,6 +241,13 @@
 (defun ub32ref/be (vector offset)
   (declare (type simple-octet-vector vector)
            (type index offset))
+  #+allegro
+  (declare (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+allegro
+  (logior (ash (aref vector offset) 24)
+          (ash (aref vector (+ offset 1)) 16)
+          (ash (aref vector (+ offset 2)) 8)
+          (aref vector (+ offset 3)))
   #+(and ccl ironclad-unsafe-assembly x86-64)
   (%ub32ref/be vector offset)
 
@@ -228,7 +271,8 @@ uint32_t r = (n << 24)
   #+(and sbcl ironclad-unsafe-assembly (or x86 x86-64))
   (swap32 (sb-sys:sap-ref-32 (sb-sys:vector-sap vector) offset))
 
-  #-(or (and ccl ironclad-unsafe-assembly x86-64)
+  #-(or allegro
+        (and ccl ironclad-unsafe-assembly x86-64)
         (and ecl ironclad-unsafe-assembly little-endian)
         (and sbcl big-endian)
         (and sbcl ironclad-unsafe-assembly (or x86 x86-64)))
@@ -240,6 +284,13 @@ uint32_t r = (n << 24)
   (declare (type (unsigned-byte 32) value)
            (type simple-octet-vector vector)
            (type index offset))
+  #+allegro
+  (declare (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+allegro
+  (setf (aref vector (+ offset 3)) (logand value #xff)
+        (aref vector (+ offset 2)) (ldb (byte 8 8) value)
+        (aref vector (+ offset 1)) (ldb (byte 8 16) value)
+        (aref vector offset) (ldb (byte 8 24) value))
   #+(and ccl ironclad-unsafe-assembly x86-64)
   (%ub32set/be value vector offset)
 
@@ -262,7 +313,8 @@ uint32_t r = (n << 24)
   #+(and sbcl ironclad-unsafe-assembly (or x86 x86-64))
   (setf (sb-sys:sap-ref-32 (sb-sys:vector-sap vector) offset) (swap32 value))
 
-  #-(or (and ccl ironclad-unsafe-assembly x86-64)
+  #-(or allegro
+        (and ccl ironclad-unsafe-assembly x86-64)
         (and ecl ironclad-unsafe-assembly little-endian)
         (and sbcl big-endian)
         (and sbcl ironclad-unsafe-assembly (or x86 x86-64)))
@@ -274,6 +326,11 @@ uint32_t r = (n << 24)
 (defun ub64ref/le (vector offset)
   (declare (type simple-octet-vector vector)
            (type index offset))
+  #+allegro
+  (declare (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+allegro
+  (logior (ash (ub32ref/le vector (+ offset 4)) 32)
+          (ub32ref/le vector offset))
   #+(and ccl ironclad-unsafe-assembly x86-64)
   (%ub64ref/le vector offset)
 
@@ -288,7 +345,8 @@ uint32_t r = (n << 24)
   #+(and sbcl little-endian 64-bit)
   (sb-sys:sap-ref-64 (sb-sys:vector-sap vector) offset)
 
-  #-(or (and ccl ironclad-unsafe-assembly x86-64)
+  #-(or allegro
+        (and ccl ironclad-unsafe-assembly x86-64)
         (and ecl ironclad-unsafe-assembly little-endian uint64-t)
         (and sbcl little-endian 64-bit))
   (dpb (ub32ref/le vector (+ offset 4))
@@ -299,6 +357,11 @@ uint32_t r = (n << 24)
   (declare (type (unsigned-byte 64) value)
            (type simple-octet-vector vector)
            (type index offset))
+  #+allegro
+  (declare (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+allegro
+  (setf (ub32ref/le vector offset) (logand value #xffffffff)
+        (ub32ref/le vector (+ offset 4)) (ldb (byte 32 32) value))
   #+(and ccl ironclad-unsafe-assembly x86-64)
   (%ub64set/le value vector offset)
 
@@ -312,7 +375,8 @@ uint32_t r = (n << 24)
   #+(and sbcl little-endian 64-bit)
   (setf (sb-sys:sap-ref-64 (sb-sys:vector-sap vector) offset) value)
 
-  #-(or (and ccl ironclad-unsafe-assembly x86-64)
+  #-(or allegro
+        (and ccl ironclad-unsafe-assembly x86-64)
         (and ecl ironclad-unsafe-assembly little-endian uint64-t)
         (and sbcl little-endian 64-bit))
   (setf (ub32ref/le vector offset) (logand value #xffffffff)
@@ -323,6 +387,11 @@ uint32_t r = (n << 24)
 (defun ub64ref/be (vector offset)
   (declare (type simple-octet-vector vector)
            (type index offset))
+  #+allegro
+  (declare (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+allegro
+  (logior (ash (ub32ref/be vector offset) 32)
+          (ub32ref/be vector (+ offset 4)))
   #+(and ccl ironclad-unsafe-assembly x86-64)
   (%ub64ref/be vector offset)
 
@@ -350,7 +419,8 @@ uint64_t r = (n << 56)
   #+(and sbcl ironclad-unsafe-assembly x86-64)
   (swap64 (sb-sys:sap-ref-64 (sb-sys:vector-sap vector) offset))
 
-  #-(or (and ccl ironclad-unsafe-assembly x86-64)
+  #-(or allegro
+        (and ccl ironclad-unsafe-assembly x86-64)
         (and ecl ironclad-unsafe-assembly little-endian uint64-t)
         (and sbcl big-endian 64-bit)
         (and sbcl ironclad-unsafe-assembly x86-64))
@@ -362,6 +432,11 @@ uint64_t r = (n << 56)
   (declare (type (unsigned-byte 64) value)
            (type simple-octet-vector vector)
            (type index offset))
+  #+allegro
+  (declare (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+  #+allegro
+  (setf (ub32ref/be vector (+ offset 4)) (logand value #xffffffff)
+        (ub32ref/be vector offset) (ldb (byte 32 32) value))
   #+(and ccl ironclad-unsafe-assembly x86-64)
   (%ub64set/be value vector offset)
 
@@ -388,7 +463,8 @@ uint64_t r = (n << 56)
   #+(and sbcl ironclad-unsafe-assembly x86-64)
   (setf (sb-sys:sap-ref-64 (sb-sys:vector-sap vector) offset) (swap64 value))
 
-  #-(or (and ccl ironclad-unsafe-assembly x86-64)
+  #-(or allegro
+        (and ccl ironclad-unsafe-assembly x86-64)
         (and ecl ironclad-unsafe-assembly little-endian uint64-t)
         (and sbcl big-endian 64-bit)
         (and sbcl ironclad-unsafe-assembly x86-64))
@@ -589,6 +665,281 @@ uint64_t r = (n << 56)
         (and ecl ironclad-unsafe-assembly)
         sbcl)
   (rol32 a (- 32 s)))
+
+;;; Allegro does not honor INLINE declarations for these primitives.  Give
+;;; it compiler macros so the hot digest loops compile to machine arithmetic
+;;; instead of going through generic function calls.
+#+allegro
+(progn
+  (define-compiler-macro mod32+ (a b)
+    `(logand #xffffffff (+ ,a ,b)))
+
+  (define-compiler-macro mod32- (a b)
+    `(logand #xffffffff (- ,a ,b)))
+
+  (define-compiler-macro mod32* (a b)
+    `(logand #xffffffff (* ,a ,b)))
+
+  (define-compiler-macro mod32ash (num count)
+    `(logand #xffffffff (ash ,num ,count)))
+
+  (define-compiler-macro mod32lognot (num)
+    `(logand #xffffffff (lognot ,num)))
+
+  (define-compiler-macro rol32 (a s)
+    `(let ((x (logand #xffffffff ,a))
+           (n (logand ,s 31)))
+       (logand #xffffffff
+               (logior (ash x n) (ash x (- n 32))))))
+
+  (define-compiler-macro ror32 (a s)
+    `(let ((x (logand #xffffffff ,a))
+           (n (logand ,s 31)))
+       (logand #xffffffff
+               (logior (ash x (- n)) (ash x (- 32 n))))))
+
+  (define-compiler-macro mod64+ (a b)
+    `(logand #xffffffffffffffff (+ ,a ,b)))
+
+  (define-compiler-macro mod64- (a b)
+    `(logand #xffffffffffffffff (- ,a ,b)))
+
+  (define-compiler-macro mod64* (a b)
+    `(logand #xffffffffffffffff (* ,a ,b)))
+
+  (define-compiler-macro mod64ash (num count)
+    `(logand #xffffffffffffffff (ash ,num ,count)))
+
+  (define-compiler-macro mod64lognot (num)
+    `(logand #xffffffffffffffff (lognot ,num)))
+
+  (define-compiler-macro rol64 (a s)
+    `(let ((x (logand #xffffffffffffffff ,a))
+           (n (logand ,s 63)))
+       (logand #xffffffffffffffff
+               (logior (ash x n) (ash x (- n 64))))))
+
+  (define-compiler-macro ror64 (a s)
+    `(let ((x (logand #xffffffffffffffff ,a))
+           (n (logand ,s 63)))
+       (logand #xffffffffffffffff
+               (logior (ash x (- n)) (ash x (- 64 n)))))))
+
+;;; On Allegro CL 64-bit, fixnums are only 60 bits wide, so every
+;;; (UNSIGNED-BYTE 64) operation is a heap-allocating bignum operation.
+;;; 64-bit digests instead split each word into two 32-bit fixnums and
+;;; perform the hot loops on the halves.  These macros return two values
+;;; (LOW HIGH).
+#+allegro
+(progn
+  (defmacro pair64-split (x)
+    (let ((v (gensym "X")))
+      `(let ((,v ,x))
+         (values (the (unsigned-byte 32) (logand #xffffffff ,v))
+                 (the (unsigned-byte 32) (ash ,v -32))))))
+
+  (defmacro pair64-join (lo hi)
+    `(logior (ash (the (unsigned-byte 32) ,hi) 32)
+             (the (unsigned-byte 32) ,lo)))
+
+  (defmacro pair64-add (alo ahi blo bhi)
+    (let ((a0 (gensym "A0")) (a1 (gensym "A1"))
+          (b0 (gensym "B0")) (b1 (gensym "B1"))
+          (s (gensym "S")) (h (gensym "H"))
+          (lo (gensym "LO")) (hi (gensym "HI")))
+      `(let* ((,a0 (the (unsigned-byte 32) ,alo))
+              (,a1 (the (unsigned-byte 32) ,ahi))
+              (,b0 (the (unsigned-byte 32) ,blo))
+              (,b1 (the (unsigned-byte 32) ,bhi))
+              (,s (+ ,a0 ,b0))
+              (,h (+ ,a1 ,b1 (the (unsigned-byte 32) (ash ,s -32))))
+              (,lo (logand #xffffffff ,s))
+              (,hi (logand #xffffffff ,h)))
+         (declare (type (unsigned-byte 32) ,lo ,hi))
+         (values ,lo ,hi))))
+
+  (defmacro pair64-xor2 (alo ahi blo bhi)
+    (let ((a0 (gensym)) (a1 (gensym)) (b0 (gensym)) (b1 (gensym)))
+      `(let ((,a0 (the (unsigned-byte 32) ,alo))
+             (,a1 (the (unsigned-byte 32) ,ahi))
+             (,b0 (the (unsigned-byte 32) ,blo))
+             (,b1 (the (unsigned-byte 32) ,bhi)))
+         (declare (type (unsigned-byte 32) ,a0 ,a1 ,b0 ,b1))
+         (values (the (unsigned-byte 32) (logxor ,a0 ,b0))
+                 (the (unsigned-byte 32) (logxor ,a1 ,b1))))))
+
+  (defmacro pair64-andc1 (alo ahi blo bhi)
+    (let ((a0 (gensym)) (a1 (gensym)) (b0 (gensym)) (b1 (gensym)))
+      `(let ((,a0 (the (unsigned-byte 32) ,alo))
+             (,a1 (the (unsigned-byte 32) ,ahi))
+             (,b0 (the (unsigned-byte 32) ,blo))
+             (,b1 (the (unsigned-byte 32) ,bhi)))
+         (declare (type (unsigned-byte 32) ,a0 ,a1 ,b0 ,b1))
+         (values (the (unsigned-byte 32)
+                      (logand (lognot ,a0) ,b0))
+                 (the (unsigned-byte 32)
+                      (logand (lognot ,a1) ,b1))))))
+
+  (defmacro pair64-rol (alo ahi n)
+    (let ((n (eval n)))
+      (if (zerop n)
+          `(let ((a0 (the (unsigned-byte 32) ,alo))
+                 (a1 (the (unsigned-byte 32) ,ahi)))
+             (declare (type (unsigned-byte 32) a0 a1))
+             (values a0 a1))
+          `(pair64-ror ,alo ,ahi ,(- 64 n)))))
+
+  (defmacro pair64-xor3 (alo ahi blo bhi clo chi)
+    (let ((a0 (gensym)) (a1 (gensym)) (b0 (gensym)) (b1 (gensym))
+          (c0 (gensym)) (c1 (gensym)))
+      `(let ((,a0 (the (unsigned-byte 32) ,alo))
+             (,a1 (the (unsigned-byte 32) ,ahi))
+             (,b0 (the (unsigned-byte 32) ,blo))
+             (,b1 (the (unsigned-byte 32) ,bhi))
+             (,c0 (the (unsigned-byte 32) ,clo))
+             (,c1 (the (unsigned-byte 32) ,chi)))
+         (declare (type (unsigned-byte 32) ,a0 ,a1 ,b0 ,b1 ,c0 ,c1))
+         (values (the (unsigned-byte 32) (logxor ,a0 ,b0 ,c0))
+                 (the (unsigned-byte 32) (logxor ,a1 ,b1 ,c1))))))
+
+  (defmacro pair64-xor5 (a0l a0h a1l a1h a2l a2h a3l a3h a4l a4h)
+    (let ((v0l (gensym)) (v0h (gensym)) (v1l (gensym)) (v1h (gensym))
+          (v2l (gensym)) (v2h (gensym)) (v3l (gensym)) (v3h (gensym))
+          (v4l (gensym)) (v4h (gensym)))
+      `(let ((,v0l (the (unsigned-byte 32) ,a0l))
+             (,v0h (the (unsigned-byte 32) ,a0h))
+             (,v1l (the (unsigned-byte 32) ,a1l))
+             (,v1h (the (unsigned-byte 32) ,a1h))
+             (,v2l (the (unsigned-byte 32) ,a2l))
+             (,v2h (the (unsigned-byte 32) ,a2h))
+             (,v3l (the (unsigned-byte 32) ,a3l))
+             (,v3h (the (unsigned-byte 32) ,a3h))
+             (,v4l (the (unsigned-byte 32) ,a4l))
+             (,v4h (the (unsigned-byte 32) ,a4h)))
+         (declare (type (unsigned-byte 32)
+                        ,v0l ,v0h ,v1l ,v1h ,v2l ,v2h
+                        ,v3l ,v3h ,v4l ,v4h))
+         (values (the (unsigned-byte 32)
+                      (logxor ,v0l ,v1l ,v2l ,v3l ,v4l))
+                 (the (unsigned-byte 32)
+                      (logxor ,v0h ,v1h ,v2h ,v3h ,v4h))))))
+
+  (defmacro pair64-and (alo ahi blo bhi)
+    (let ((a0 (gensym)) (a1 (gensym)) (b0 (gensym)) (b1 (gensym)))
+      `(let ((,a0 (the (unsigned-byte 32) ,alo))
+             (,a1 (the (unsigned-byte 32) ,ahi))
+             (,b0 (the (unsigned-byte 32) ,blo))
+             (,b1 (the (unsigned-byte 32) ,bhi)))
+         (declare (type (unsigned-byte 32) ,a0 ,a1 ,b0 ,b1))
+         (values (the (unsigned-byte 32) (logand ,a0 ,b0))
+                 (the (unsigned-byte 32) (logand ,a1 ,b1))))))
+
+  (defmacro pair64-ch (elo ehi flo fhi glo ghi)
+    (let ((e0 (gensym)) (e1 (gensym)) (f0 (gensym)) (f1 (gensym))
+          (g0 (gensym)) (g1 (gensym)))
+      `(let ((,e0 (the (unsigned-byte 32) ,elo))
+             (,e1 (the (unsigned-byte 32) ,ehi))
+             (,f0 (the (unsigned-byte 32) ,flo))
+             (,f1 (the (unsigned-byte 32) ,fhi))
+             (,g0 (the (unsigned-byte 32) ,glo))
+             (,g1 (the (unsigned-byte 32) ,ghi)))
+         (declare (type (unsigned-byte 32) ,e0 ,e1 ,f0 ,f1 ,g0 ,g1))
+         (values (the (unsigned-byte 32)
+                      (logxor ,g0 (logand ,e0 (logxor ,f0 ,g0))))
+                 (the (unsigned-byte 32)
+                      (logxor ,g1 (logand ,e1 (logxor ,f1 ,g1))))))))
+
+  (defmacro pair64-maj (alo ahi blo bhi clo chi)
+    (let ((a0 (gensym)) (a1 (gensym)) (b0 (gensym)) (b1 (gensym))
+          (c0 (gensym)) (c1 (gensym)))
+      `(let ((,a0 (the (unsigned-byte 32) ,alo))
+             (,a1 (the (unsigned-byte 32) ,ahi))
+             (,b0 (the (unsigned-byte 32) ,blo))
+             (,b1 (the (unsigned-byte 32) ,bhi))
+             (,c0 (the (unsigned-byte 32) ,clo))
+             (,c1 (the (unsigned-byte 32) ,chi)))
+         (declare (type (unsigned-byte 32) ,a0 ,a1 ,b0 ,b1 ,c0 ,c1))
+         (values (the (unsigned-byte 32)
+                      (logxor (logand ,a0 ,b0) (logand ,a0 ,c0)
+                              (logand ,b0 ,c0)))
+                 (the (unsigned-byte 32)
+                      (logxor (logand ,a1 ,b1) (logand ,a1 ,c1)
+                              (logand ,b1 ,c1)))))))
+
+  (defmacro pair64-ror (alo ahi r)
+    (let ((r (eval r))
+          (a0 (gensym)) (a1 (gensym)))
+      (cond
+        ((= r 32)
+         `(let ((,a0 (the (unsigned-byte 32) ,alo))
+                (,a1 (the (unsigned-byte 32) ,ahi)))
+            (declare (type (unsigned-byte 32) ,a0 ,a1))
+            (values ,a1 ,a0)))
+        ((< r 32)
+         ;; Mask the bits that would shift past bit 31 before shifting so
+         ;; every intermediate stays within an Allegro 61-bit fixnum.  An
+         ;; unmasked left shift (e.g. by 30) can reach bit 61, turning the
+         ;; whole round into generic bignum arithmetic.  The bounded
+         ;; (UNSIGNED-BYTE R) declarations are needed so the compiler knows
+         ;; the shifted mask result fits in a fixnum too.
+         (let ((mask (1- (ash 1 r)))
+               (rsh (- 32 r))
+               (m0 (gensym "M0")) (m1 (gensym "M1")))
+           `(let ((,a0 (the (unsigned-byte 32) ,alo))
+                  (,a1 (the (unsigned-byte 32) ,ahi)))
+              (declare (type (unsigned-byte 32) ,a0 ,a1))
+              (let ((,m0 (logand ,a0 ,mask))
+                    (,m1 (logand ,a1 ,mask)))
+                (declare (type (unsigned-byte ,r) ,m0 ,m1))
+                (values (the (unsigned-byte 32)
+                             (logior (ash ,a0 ,(- r))
+                                     (ash ,m1 ,rsh)))
+                        (the (unsigned-byte 32)
+                             (logior (ash ,a1 ,(- r))
+                                     (ash ,m0 ,rsh))))))))
+        (t
+         (let ((s (- r 32)))
+           (if (zerop s)
+               `(let ((,a0 (the (unsigned-byte 32) ,alo))
+                      (,a1 (the (unsigned-byte 32) ,ahi)))
+                  (declare (type (unsigned-byte 32) ,a0 ,a1))
+                  (values ,a0 ,a1))
+               (let ((mask (1- (ash 1 s)))
+                     (lsh (- 32 s))
+                     (m0 (gensym "M0")) (m1 (gensym "M1")))
+                 `(let ((,a0 (the (unsigned-byte 32) ,alo))
+                        (,a1 (the (unsigned-byte 32) ,ahi)))
+                    (declare (type (unsigned-byte 32) ,a0 ,a1))
+                    (let ((,m0 (logand ,a0 ,mask))
+                          (,m1 (logand ,a1 ,mask)))
+                      (declare (type (unsigned-byte ,s) ,m0 ,m1))
+                      (values (the (unsigned-byte 32)
+                                   (logior (ash ,a1 ,(- s))
+                                           (ash ,m0 ,lsh)))
+                              (the (unsigned-byte 32)
+                                   (logior (ash ,a0 ,(- s))
+                                           (ash ,m1 ,lsh)))))))))))))
+
+  (defmacro pair64-shr (alo ahi n)
+    (let ((n (eval n))
+          (a0 (gensym)) (a1 (gensym)))
+      (if (zerop n)
+          `(let ((,a0 (the (unsigned-byte 32) ,alo))
+                 (,a1 (the (unsigned-byte 32) ,ahi)))
+             (declare (type (unsigned-byte 32) ,a0 ,a1))
+             (values ,a0 ,a1))
+          (let ((mask (1- (ash 1 n)))
+                (m1 (gensym "M1")))
+            `(let ((,a0 (the (unsigned-byte 32) ,alo))
+                   (,a1 (the (unsigned-byte 32) ,ahi)))
+               (declare (type (unsigned-byte 32) ,a0 ,a1))
+               (let ((,m1 (logand ,a1 ,mask)))
+                 (declare (type (unsigned-byte ,n) ,m1))
+                 (values (the (unsigned-byte 32)
+                              (logand #xffffffff
+                                      (logior (ash ,a0 ,(- n))
+                                              (ash ,m1 ,(- 32 n)))))
+                         (the (unsigned-byte 32) (ash ,a1 ,(- n)))))))))))
 
 (declaim #+ironclad-unsafe-fast-mod64-arithmetic (inline mod64+ mod64- mod64*)
          (ftype (function ((unsigned-byte 64) (unsigned-byte 64)) (unsigned-byte 64)) mod64+))

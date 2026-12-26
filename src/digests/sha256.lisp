@@ -41,6 +41,62 @@
  #x5B9CCA4F #x682E6FF3 #x748F82EE #x78A5636F #x84C87814 #x8CC70208
  #x90BEFFFA #xA4506CEB #xBEF9A3F7 #xC67178F2))
 
+(defmacro sha256-u32 (x)
+  `(the (unsigned-byte 32) ,x))
+
+(defmacro sha256-add32 (x y)
+  `(logand #xffffffff
+           (+ (sha256-u32 ,x) (sha256-u32 ,y))))
+
+(defmacro sha256-rol32 (x s)
+  (let ((s (eval s)))
+    `(logand #xffffffff
+             (logior
+              (sha256-u32
+               (ash (logand (sha256-u32 ,x)
+                            ,(1- (ash 1 (- 32 s))))
+                    ,s))
+              (sha256-u32
+               (ash (sha256-u32 ,x) ,(- s 32)))))))
+
+(defmacro sha256-ch (x y z)
+  `(sha256-u32
+    (logxor (sha256-u32 ,z)
+            (logand (sha256-u32 ,x)
+                    (logxor (sha256-u32 ,y)
+                            (sha256-u32 ,z))))))
+
+(defmacro sha256-maj (x y z)
+  `(sha256-u32
+    (logxor
+     (sha256-u32 (logand (sha256-u32 ,x) (sha256-u32 ,y)))
+     (sha256-u32 (logand (sha256-u32 ,x) (sha256-u32 ,z)))
+     (sha256-u32 (logand (sha256-u32 ,y) (sha256-u32 ,z))))))
+
+(defmacro sha256-sigma0 (x)
+  `(sha256-u32
+    (logxor (sha256-rol32 ,x 30)
+            (sha256-rol32 ,x 19)
+            (sha256-rol32 ,x 10))))
+
+(defmacro sha256-sigma1 (x)
+  `(sha256-u32
+    (logxor (sha256-rol32 ,x 26)
+            (sha256-rol32 ,x 21)
+            (sha256-rol32 ,x 7))))
+
+(defmacro sha256-expand-sigma0 (x)
+  `(sha256-u32
+    (logxor (sha256-rol32 ,x 25)
+            (sha256-rol32 ,x 14)
+            (sha256-u32 (ash (sha256-u32 ,x) -3)))))
+
+(defmacro sha256-expand-sigma1 (x)
+  `(sha256-u32
+    (logxor (sha256-rol32 ,x 15)
+            (sha256-rol32 ,x 13)
+            (sha256-u32 (ash (sha256-u32 ,x) -10)))))
+
 (defun update-sha256-block (regs block)
   (declare (type sha256-regs regs))
   (declare (type (simple-array (unsigned-byte 32) (64)) block)
@@ -49,86 +105,72 @@
         (c (sha256-regs-c regs)) (d (sha256-regs-d regs))
         (e (sha256-regs-e regs)) (f (sha256-regs-f regs))
         (g (sha256-regs-g regs)) (h (sha256-regs-h regs)))
-    (flet ((ch (x y z)
-             #+cmu
-             (kernel:32bit-logical-xor z
-                                       (kernel:32bit-logical-and x
-                                                                 (kernel:32bit-logical-xor y z)))
-             #-cmu
-             (logxor z (logand x (logxor y z))))
-           (maj (x y z)
-             (ldb (byte 32 0) (logxor (logand x y) (logand x z)
-                                      (logand y z))))
-           (sigma0 (x)
-             (logxor (rol32 x 30) (rol32 x 19) (rol32 x 10)))
-           (sigma1 (x)
-             (logxor (rol32 x 26) (rol32 x 21) (rol32 x 7))))
-      #+ironclad-unsafe-fast-mod32-arithmetic
-      (declare (inline ch maj sigma0 sigma1))
-      (macrolet ((sha256-round (i a b c d e f g h)
-                   `(let ((x (mod32+ (sigma1 ,e)
-                                        (mod32+ (ch ,e ,f ,g)
-                                                (mod32+ ,h
-                                                        (mod32+ (aref block ,i)
-                                                                (aref +sha256-round-constants+ ,i)))))))
-                     (declare (type (unsigned-byte 32) x))
-                     (setf ,d (mod32+ ,d x)
-                      ,h (mod32+ (sigma0 ,a)
-                          (mod32+ (maj ,a ,b ,c) x))))))
-        ;; Yay for "implementation-dependent" behavior (6.1.1.4).
-        #.(let ((xvars (make-circular-list 'a 'b 'c 'd 'e 'f 'g 'h)))
-            (loop for i from 0 below 64
-                  for vars on xvars by #'(lambda (x) (nthcdr 7 x))
-                  collect `(sha256-round ,i ,@(circular-list-subseq vars 0 8)) into forms
-                  finally (return `(progn ,@forms))))
-        #.(loop for slot in '(a b c d e f g h)
-                collect (let ((regs-accessor (symbolicate '#:sha256-regs- slot)))
-                          `(setf (,regs-accessor regs)
-                            (mod32+ (,regs-accessor regs) ,slot))) into forms
-                finally (return `(progn ,@forms)))
-        regs))))
+    (declare (type (unsigned-byte 32) a b c d e f g h))
+    (macrolet ((sha256-round (i a b c d e f g h)
+                 `(let ((x (sha256-add32
+                            (sha256-sigma1 ,e)
+                            (sha256-add32
+                             (sha256-ch ,e ,f ,g)
+                             (sha256-add32
+                              ,h
+                              (sha256-add32 (aref block ,i)
+                                            (aref +sha256-round-constants+ ,i)))))))
+                    (declare (type (unsigned-byte 32) x))
+                    (setf ,d (sha256-add32 ,d x)
+                          ,h (sha256-add32
+                              (sha256-sigma0 ,a)
+                              (sha256-add32 (sha256-maj ,a ,b ,c) x))))))
+      ;; Yay for "implementation-dependent" behavior (6.1.1.4).
+      #.(let ((xvars (make-circular-list 'a 'b 'c 'd 'e 'f 'g 'h)))
+          (loop for i from 0 below 64
+                for vars on xvars by #'(lambda (x) (nthcdr 7 x))
+                collect `(sha256-round ,i ,@(circular-list-subseq vars 0 8)) into forms
+                finally (return `(progn ,@forms))))
+      #.(loop for slot in '(a b c d e f g h)
+              collect (let ((regs-accessor (symbolicate '#:sha256-regs- slot)))
+                        `(setf (,regs-accessor regs)
+                          (sha256-add32 (,regs-accessor regs) ,slot))) into forms
+              finally (return `(progn ,@forms)))
+      regs)))
 
 (defun update-sha256-block-fast (regs block)
   (declare (type sha256-regs regs)
-           (type (simple-array (unsigned-byte 32) (64)) block))
+           (type (simple-array (unsigned-byte 32) (64)) block)
+           #.(burn-baby-burn))
   (let ((a (sha256-regs-a regs)) (b (sha256-regs-b regs))
         (c (sha256-regs-c regs)) (d (sha256-regs-d regs))
         (e (sha256-regs-e regs)) (f (sha256-regs-f regs))
         (g (sha256-regs-g regs)) (h (sha256-regs-h regs)))
     (declare (type (unsigned-byte 32) a b c d e f g h))
-    (flet ((ch (x y z)
-             (logxor z (logand x (logxor y z))))
-           (maj (x y z)
-             (logxor (logand x y) (logand x z) (logand y z)))
-           (sigma0 (x)
-             (logxor (rol32 x 30) (rol32 x 19) (rol32 x 10)))
-           (sigma1 (x)
-             (logxor (rol32 x 26) (rol32 x 21) (rol32 x 7))))
-      (dotimes (i 64)
-        (let* ((w (aref block i))
-               (k (aref +sha256-round-constants+ i))
-               (t1 (logand #xffffffff
-                           (+ h (sigma1 e) (ch e f g) w k)))
-               (t2 (logand #xffffffff
-                           (+ (sigma0 a) (maj a b c)))))
-          (declare (type (unsigned-byte 32) w k t1 t2))
-          (psetf h g
-                 g f
-                 f e
-                 e (logand #xffffffff (+ d t1))
-                 d c
-                 c b
-                 b a
-                 a (logand #xffffffff (+ t1 t2)))))
-      (setf (sha256-regs-a regs) (logand #xffffffff (+ (sha256-regs-a regs) a))
-            (sha256-regs-b regs) (logand #xffffffff (+ (sha256-regs-b regs) b))
-            (sha256-regs-c regs) (logand #xffffffff (+ (sha256-regs-c regs) c))
-            (sha256-regs-d regs) (logand #xffffffff (+ (sha256-regs-d regs) d))
-            (sha256-regs-e regs) (logand #xffffffff (+ (sha256-regs-e regs) e))
-            (sha256-regs-f regs) (logand #xffffffff (+ (sha256-regs-f regs) f))
-            (sha256-regs-g regs) (logand #xffffffff (+ (sha256-regs-g regs) g))
-            (sha256-regs-h regs) (logand #xffffffff (+ (sha256-regs-h regs) h)))
-      regs)))
+    (dotimes (i 64)
+      (let* ((w (aref block i))
+             (k (aref +sha256-round-constants+ i))
+             (t1 (sha256-add32
+                  h
+                  (sha256-add32
+                   (sha256-sigma1 e)
+                   (sha256-add32 (sha256-ch e f g)
+                                 (sha256-add32 w k)))))
+             (t2 (sha256-add32 (sha256-sigma0 a)
+                               (sha256-maj a b c))))
+        (declare (type (unsigned-byte 32) w k t1 t2))
+        (psetf h g
+               g f
+               f e
+               e (sha256-add32 d t1)
+               d c
+               c b
+               b a
+               a (sha256-add32 t1 t2))))
+    (setf (sha256-regs-a regs) (sha256-add32 (sha256-regs-a regs) a)
+          (sha256-regs-b regs) (sha256-add32 (sha256-regs-b regs) b)
+          (sha256-regs-c regs) (sha256-add32 (sha256-regs-c regs) c)
+          (sha256-regs-d regs) (sha256-add32 (sha256-regs-d regs) d)
+          (sha256-regs-e regs) (sha256-add32 (sha256-regs-e regs) e)
+          (sha256-regs-f regs) (sha256-add32 (sha256-regs-f regs) f)
+          (sha256-regs-g regs) (sha256-add32 (sha256-regs-g regs) g)
+          (sha256-regs-h regs) (sha256-add32 (sha256-regs-h regs) h))
+    regs))
 
 ;;;; SHA-NI (SHA-256 SIMD) support
 ;;;;
@@ -143,21 +185,16 @@
 (defun sha256-expand-block (block)
   (declare (type (simple-array (unsigned-byte 32) (64)) block)
            #.(burn-baby-burn))
-  (flet ((sigma0 (x)
-           (declare (type (unsigned-byte 32) x))
-           (logxor (rol32 x 25) (rol32 x 14) (mod32ash x -3)))
-         (sigma1 (x)
-           (declare (type (unsigned-byte 32) x))
-           (logxor (rol32 x 15) (rol32 x 13) (mod32ash x -10))))
-    #+ironclad-unsafe-fast-mod32-arithmetic
-    (declare (inline sigma0 sigma1))
-    (loop for i from 16 below 64 do
-          (setf (aref block i)
-                (mod32+ (sigma1 (aref block (- i 2)))
-                        (mod32+ (aref block (- i 7))
-                                (mod32+ (sigma0 (aref block (- i 15)))
-                                        (aref block (- i 16)))))))
-    (values)))
+  (loop for i of-type fixnum from 16 below 64 do
+        (setf (aref block i)
+              (sha256-add32
+               (sha256-expand-sigma1 (aref block (- i 2)))
+               (sha256-add32
+                (aref block (- i 7))
+                (sha256-add32
+                 (sha256-expand-sigma0 (aref block (- i 15)))
+                 (aref block (- i 16)))))))
+  (values))
 
 ;;;; SHA-NI (SHA-256 SIMD) support
 ;;;;
@@ -396,6 +433,10 @@ ironclad_sha256_digest_bytes(uint8_t *out, const uint8_t *msg, size_t len,
 
 (define-digest-updater sha256
   (flet ((compress (state sequence offset)
+           #+allegro
+           (when *allegro-native-sha2-p*
+             (allegro-native-sha256-transform (sha256-regs state) sequence offset)
+             (return-from compress (values)))
            (let ((block (sha256-block state)))
              (fill-block-ub8-be block sequence offset)
              #+(and sbcl x86-64)
@@ -426,24 +467,60 @@ ironclad_sha256_digest_bytes(uint8_t *out, const uint8_t *msg, size_t len,
              (type (simple-array (unsigned-byte 32) (64)) block)
              (type (simple-array (unsigned-byte 8) (64)) buffer))
     (setf (aref buffer buffer-index) #x80)
-    (when (> buffer-index 55)
-      (loop for index of-type (integer 0 64)
-         from (1+ buffer-index) below 64
-         do (setf (aref buffer index) #x00))
-      (fill-block-ub8-be block buffer 0)
-      (sha256-compress-word-block regs block)
-      (loop for index of-type (integer 0 16)
-         from 0 below 16
-         do (setf (aref block index) #x00000000)))
-    (when (<= buffer-index 55)
-      (loop for index of-type (integer 0 64)
-         from (1+ buffer-index) below 64
-         do (setf (aref buffer index) #x00))
-      ;; copy the data to BLOCK prematurely
-      (fill-block-ub8-be block buffer 0))
-    ;; fill in the remaining block data
-    (store-data-length block total-length 14 t)
-    (sha256-compress-word-block regs block)
+    #+allegro
+    (if *allegro-native-sha2-p*
+        (progn
+          (when (> buffer-index 55)
+            (loop for index of-type (integer 0 64)
+               from (1+ buffer-index) below 64
+               do (setf (aref buffer index) #x00))
+            (allegro-native-sha256-transform regs buffer 0)
+            (fill buffer 0 :start 0 :end 64))
+          (when (<= buffer-index 55)
+            (loop for index of-type (integer 0 64)
+               from (1+ buffer-index) below 64
+               do (setf (aref buffer index) #x00)))
+          (setf (ub64ref/be buffer 56) total-length)
+          (allegro-native-sha256-transform regs buffer 0))
+        (progn
+          (when (> buffer-index 55)
+            (loop for index of-type (integer 0 64)
+               from (1+ buffer-index) below 64
+               do (setf (aref buffer index) #x00))
+            (fill-block-ub8-be block buffer 0)
+            (sha256-compress-word-block regs block)
+            (loop for index of-type (integer 0 16)
+               from 0 below 16
+               do (setf (aref block index) #x00000000)))
+          (when (<= buffer-index 55)
+            (loop for index of-type (integer 0 64)
+               from (1+ buffer-index) below 64
+               do (setf (aref buffer index) #x00))
+            ;; copy the data to BLOCK prematurely
+            (fill-block-ub8-be block buffer 0))
+          ;; fill in the remaining block data
+          (store-data-length block total-length 14 t)
+          (sha256-compress-word-block regs block)))
+    #-allegro
+    (progn
+      (when (> buffer-index 55)
+        (loop for index of-type (integer 0 64)
+           from (1+ buffer-index) below 64
+           do (setf (aref buffer index) #x00))
+        (fill-block-ub8-be block buffer 0)
+        (sha256-compress-word-block regs block)
+        (loop for index of-type (integer 0 16)
+           from 0 below 16
+           do (setf (aref block index) #x00000000)))
+      (when (<= buffer-index 55)
+        (loop for index of-type (integer 0 64)
+           from (1+ buffer-index) below 64
+           do (setf (aref buffer index) #x00))
+        ;; copy the data to BLOCK prematurely
+        (fill-block-ub8-be block buffer 0))
+      ;; fill in the remaining block data
+      (store-data-length block total-length 14 t)
+      (sha256-compress-word-block regs block))
     (finalize-registers state regs)))
 
 (defdigest sha256 :digest-length 32 :block-length 64)

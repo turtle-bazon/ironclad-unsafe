@@ -78,6 +78,221 @@
 #x28DB77F523047D84 #x32CAAB7B40C72493 #x3C9EBE0A15C9BEBC #x431D67C49C100D4C
 #x4CC5D4BECB3E42B6 #x597F299CFC657E2A #x5FCB6FAB3AD6FAEC #x6C44198C4A475817))
 
+#+allegro
+(progn
+  (defconst +sha512-round-constants-lo+
+    (let ((a (make-array 80 :element-type '(unsigned-byte 32))))
+      (dotimes (i 80 a)
+        (setf (aref a i) (logand #xffffffff (aref +sha512-round-constants+ i))))))
+  (defconst +sha512-round-constants-hi+
+    (let ((a (make-array 80 :element-type '(unsigned-byte 32))))
+      (dotimes (i 80 a)
+        (setf (aref a i) (ash (aref +sha512-round-constants+ i) -32))))))
+
+#+allegro
+(progn
+  (defun make-sha512-pair-lo (regs)
+    (declare (type sha512-regs regs))
+    (let ((result (make-array 8 :element-type '(unsigned-byte 32))))
+      (dotimes (i 8 result)
+        (setf (aref result i)
+              (logand #xffffffff (aref regs i))))))
+
+  (defun make-sha512-pair-hi (regs)
+    (declare (type sha512-regs regs))
+    (let ((result (make-array 8 :element-type '(unsigned-byte 32))))
+      (dotimes (i 8 result)
+        (setf (aref result i)
+              (ash (aref regs i) -32)))))
+
+  (defun sha512-copy-pairs-from-regs (regs pair-lo pair-hi)
+    (declare (type sha512-regs regs)
+             (type (simple-array (unsigned-byte 32) (8)) pair-lo pair-hi))
+    (dotimes (i 8 pair-lo)
+      (let ((x (aref regs i)))
+        (declare (type (unsigned-byte 64) x))
+        (setf (aref pair-lo i) (logand #xffffffff x)
+              (aref pair-hi i) (ash x -32)))))
+
+  (defun sha512-copy-regs-from-pairs (regs pair-lo pair-hi)
+    (declare (type sha512-regs regs)
+             (type (simple-array (unsigned-byte 32) (8)) pair-lo pair-hi))
+    (dotimes (i 8 regs)
+      (let ((lo (aref pair-lo i))
+            (hi (aref pair-hi i)))
+        (declare (type (unsigned-byte 32) lo hi))
+        (setf (aref regs i)
+              (logior (ash hi 32) lo)))))
+
+  (defun sha512-write-digest-pairs (pair-lo pair-hi buffer start count)
+    (declare (type (simple-array (unsigned-byte 32) (8)) pair-lo pair-hi)
+             (type simple-octet-vector buffer)
+             (type fixnum start count))
+    (dotimes (i count buffer)
+      (setf (ub32ref/be buffer (+ start (* i 8))) (aref pair-hi i)
+            (ub32ref/be buffer (+ start (* i 8) 4)) (aref pair-lo i))))
+
+  (defun fill-block-ub8-be/64-pairs (w-lo w-hi vector offset)
+    (declare (type (simple-array (unsigned-byte 32) (80)) w-lo w-hi)
+             (type simple-octet-vector vector)
+             (type fixnum offset)
+             #.(burn-baby-burn))
+    (loop for i of-type fixnum from 0 below 16
+          for j of-type fixnum = offset then (+ j 8)
+          do (setf (aref w-hi i) (ub32ref/be vector j)
+                   (aref w-lo i) (ub32ref/be vector (+ j 4))))
+    (values))
+
+  (defun update-sha512-block-pairs (regs-lo regs-hi w-lo w-hi)
+    (declare (type (simple-array (unsigned-byte 32) (8)) regs-lo regs-hi)
+             (type (simple-array (unsigned-byte 32) (80)) w-lo w-hi)
+             #.(burn-baby-burn))
+    (macrolet
+        ((s0 (lo hi)
+           `(multiple-value-bind (r1l r1h) (pair64-ror ,lo ,hi 1)
+              (declare (type (unsigned-byte 32) r1l r1h))
+              (multiple-value-bind (r2l r2h) (pair64-ror ,lo ,hi 8)
+                (declare (type (unsigned-byte 32) r2l r2h))
+                (multiple-value-bind (srl srh) (pair64-shr ,lo ,hi 7)
+                  (declare (type (unsigned-byte 32) srl srh))
+                  (pair64-xor3 r1l r1h r2l r2h srl srh)))))
+         (s1 (lo hi)
+           `(multiple-value-bind (r1l r1h) (pair64-ror ,lo ,hi 19)
+              (declare (type (unsigned-byte 32) r1l r1h))
+              (multiple-value-bind (r2l r2h) (pair64-ror ,lo ,hi 61)
+                (declare (type (unsigned-byte 32) r2l r2h))
+                (multiple-value-bind (srl srh) (pair64-shr ,lo ,hi 6)
+                  (declare (type (unsigned-byte 32) srl srh))
+                  (pair64-xor3 r1l r1h r2l r2h srl srh)))))
+         (sigma0 (lo hi)
+           `(multiple-value-bind (r1l r1h) (pair64-ror ,lo ,hi 28)
+              (declare (type (unsigned-byte 32) r1l r1h))
+              (multiple-value-bind (r2l r2h) (pair64-ror ,lo ,hi 34)
+                (declare (type (unsigned-byte 32) r2l r2h))
+                (multiple-value-bind (r3l r3h) (pair64-ror ,lo ,hi 39)
+                  (declare (type (unsigned-byte 32) r3l r3h))
+                  (pair64-xor3 r1l r1h r2l r2h r3l r3h)))))
+         (sigma1 (lo hi)
+           `(multiple-value-bind (r1l r1h) (pair64-ror ,lo ,hi 14)
+              (declare (type (unsigned-byte 32) r1l r1h))
+              (multiple-value-bind (r2l r2h) (pair64-ror ,lo ,hi 18)
+                (declare (type (unsigned-byte 32) r2l r2h))
+                (multiple-value-bind (r3l r3h) (pair64-ror ,lo ,hi 41)
+                  (declare (type (unsigned-byte 32) r3l r3h))
+                  (pair64-xor3 r1l r1h r2l r2h r3l r3h)))))
+         (save (index lo hi)
+           `(multiple-value-bind (nlo nhi)
+                (pair64-add (aref regs-lo ,index) (aref regs-hi ,index)
+                            ,lo ,hi)
+              (declare (type (unsigned-byte 32) nlo nhi))
+              (setf (aref regs-lo ,index) nlo
+                    (aref regs-hi ,index) nhi))))
+      (loop for j of-type fixnum from 16 below 80 do
+        (let ((x2l (aref w-lo (- j 2))) (x2h (aref w-hi (- j 2)))
+              (x15l (aref w-lo (- j 15))) (x15h (aref w-hi (- j 15))))
+          (declare (type (unsigned-byte 32) x2l x2h x15l x15h))
+          (multiple-value-bind (s1l s1h) (s1 x2l x2h)
+            (declare (type (unsigned-byte 32) s1l s1h))
+            (multiple-value-bind (s0l s0h) (s0 x15l x15h)
+              (declare (type (unsigned-byte 32) s0l s0h))
+              (multiple-value-bind (a1l a1h)
+                  (pair64-add s1l s1h
+                              (aref w-lo (- j 7)) (aref w-hi (- j 7)))
+                (declare (type (unsigned-byte 32) a1l a1h))
+                (multiple-value-bind (a2l a2h)
+                    (pair64-add s0l s0h
+                                (aref w-lo (- j 16)) (aref w-hi (- j 16)))
+                  (declare (type (unsigned-byte 32) a2l a2h))
+                  (multiple-value-bind (wl wh) (pair64-add a1l a1h a2l a2h)
+                    (declare (type (unsigned-byte 32) wl wh))
+                    (setf (aref w-lo j) wl
+                          (aref w-hi j) wh))))))))
+      (let ((a-lo (aref regs-lo 0)) (a-hi (aref regs-hi 0))
+            (b-lo (aref regs-lo 1)) (b-hi (aref regs-hi 1))
+            (c-lo (aref regs-lo 2)) (c-hi (aref regs-hi 2))
+            (d-lo (aref regs-lo 3)) (d-hi (aref regs-hi 3))
+            (e-lo (aref regs-lo 4)) (e-hi (aref regs-hi 4))
+            (f-lo (aref regs-lo 5)) (f-hi (aref regs-hi 5))
+            (g-lo (aref regs-lo 6)) (g-hi (aref regs-hi 6))
+            (h-lo (aref regs-lo 7)) (h-hi (aref regs-hi 7)))
+        (declare (type (unsigned-byte 32)
+                       a-lo a-hi b-lo b-hi c-lo c-hi d-lo d-hi
+                       e-lo e-hi f-lo f-hi g-lo g-hi h-lo h-hi))
+        (dotimes (i 80)
+          (multiple-value-bind (wklo wkhi)
+              (pair64-add (aref w-lo i) (aref w-hi i)
+                          (aref +sha512-round-constants-lo+ i)
+                          (aref +sha512-round-constants-hi+ i))
+            (declare (type (unsigned-byte 32) wklo wkhi))
+            (multiple-value-bind (s1l s1h) (sigma1 e-lo e-hi)
+              (declare (type (unsigned-byte 32) s1l s1h))
+              (multiple-value-bind (chl chh)
+                  (pair64-ch e-lo e-hi f-lo f-hi g-lo g-hi)
+                (declare (type (unsigned-byte 32) chl chh))
+                (multiple-value-bind (xhlo xhhi)
+                    (pair64-add s1l s1h chl chh)
+                  (declare (type (unsigned-byte 32) xhlo xhhi))
+                  (multiple-value-bind (xwlo xwhi)
+                      (pair64-add xhlo xhhi wklo wkhi)
+                    (declare (type (unsigned-byte 32) xwlo xwhi))
+                    (multiple-value-bind (t1lo t1hi)
+                        (pair64-add h-lo h-hi xwlo xwhi)
+                      (declare (type (unsigned-byte 32) t1lo t1hi))
+                      (multiple-value-bind (s0l s0h) (sigma0 a-lo a-hi)
+                        (declare (type (unsigned-byte 32) s0l s0h))
+                        (multiple-value-bind (majlo majhi)
+                            (pair64-maj a-lo a-hi b-lo b-hi c-lo c-hi)
+                          (declare (type (unsigned-byte 32) majlo majhi))
+                          (multiple-value-bind (t2lo t2hi)
+                              (pair64-add s0l s0h majlo majhi)
+                            (declare (type (unsigned-byte 32) t2lo t2hi))
+                            (multiple-value-bind (nelo nehi)
+                                (pair64-add d-lo d-hi t1lo t1hi)
+                              (declare (type (unsigned-byte 32) nelo nehi))
+                              (multiple-value-bind (nalo nahi)
+                                  (pair64-add t1lo t1hi t2lo t2hi)
+                                (declare (type (unsigned-byte 32) nalo nahi))
+                                (psetf h-lo g-lo h-hi g-hi
+                                       g-lo f-lo g-hi f-hi
+                                       f-lo e-lo f-hi e-hi
+                                       e-lo nelo e-hi nehi
+                                       d-lo c-lo d-hi c-hi
+                                       c-lo b-lo c-hi b-hi
+                                       b-lo a-lo b-hi a-hi
+                                       a-lo nalo a-hi nahi)))))))))))))
+        (save 0 a-lo a-hi)
+        (save 1 b-lo b-hi)
+        (save 2 c-lo c-hi)
+        (save 3 d-lo d-hi)
+        (save 4 e-lo e-hi)
+        (save 5 f-lo f-hi)
+        (save 6 g-lo g-hi)
+        (save 7 h-lo h-hi)))
+    regs-lo))
+
+#+allegro
+(defun update-sha512-block (regs block &optional schedule-lo schedule-hi)
+  (declare (type sha512-regs regs)
+           (type (simple-array (unsigned-byte 64) (80)) block)
+           #.(burn-baby-burn))
+  (let ((w-lo (or schedule-lo
+                  (make-array 80 :element-type '(unsigned-byte 32))))
+        (w-hi (or schedule-hi
+                  (make-array 80 :element-type '(unsigned-byte 32))))
+        (r-lo (make-array 8 :element-type '(unsigned-byte 32)))
+        (r-hi (make-array 8 :element-type '(unsigned-byte 32))))
+    (declare (type (simple-array (unsigned-byte 32) (80)) w-lo w-hi)
+             (type (simple-array (unsigned-byte 32) (8)) r-lo r-hi))
+    (dotimes (i 16)
+      (let ((x (aref block i)))
+        (declare (type (unsigned-byte 64) x))
+        (setf (aref w-lo i) (logand #xffffffff x)
+              (aref w-hi i) (ash x -32))))
+    (sha512-copy-pairs-from-regs regs r-lo r-hi)
+    (update-sha512-block-pairs r-lo r-hi w-lo w-hi)
+    (sha512-copy-regs-from-pairs regs r-lo r-hi)))
+
+#-allegro
 (defun update-sha512-block (regs block)
   (declare (type sha512-regs regs))
   (declare (type (simple-array (unsigned-byte 64) (80)) block)
@@ -143,12 +358,26 @@
              (:include mdx))
   (regs (initial-sha512-regs) :type sha512-regs :read-only t)
   (block (make-array 80 :element-type '(unsigned-byte 64)) :read-only t
-         :type (simple-array (unsigned-byte 64) (80))))
+         :type (simple-array (unsigned-byte 64) (80)))
+  #+allegro
+  (schedule-lo (make-array 80 :element-type '(unsigned-byte 32)) :read-only t
+               :type (simple-array (unsigned-byte 32) (80)))
+  #+allegro
+  (schedule-hi (make-array 80 :element-type '(unsigned-byte 32)) :read-only t
+               :type (simple-array (unsigned-byte 32) (80)))
+  #+allegro
+  (pair-lo (make-sha512-pair-lo (initial-sha512-regs)) :read-only t
+           :type (simple-array (unsigned-byte 32) (8)))
+  #+allegro
+  (pair-hi (make-sha512-pair-hi (initial-sha512-regs)) :read-only t
+           :type (simple-array (unsigned-byte 32) (8))))
 
 (defstruct (sha384
              (:include sha512)
              (:constructor %make-sha384-digest
               (&aux (regs (initial-sha384-regs))
+                    #+allegro (pair-lo (make-sha512-pair-lo (initial-sha384-regs)))
+                    #+allegro (pair-hi (make-sha512-pair-hi (initial-sha384-regs)))
                     (buffer (make-array 128 :element-type '(unsigned-byte 8)))))
              (:copier nil))
   ;; No slots.
@@ -158,6 +387,8 @@
              (:include sha512)
              (:constructor %make-sha512/224-digest
               (&aux (regs (initial-sha512/224-regs))
+                    #+allegro (pair-lo (make-sha512-pair-lo (initial-sha512/224-regs)))
+                    #+allegro (pair-hi (make-sha512-pair-hi (initial-sha512/224-regs)))
                     (buffer (make-array 128 :element-type '(unsigned-byte 8)))))
              (:copier nil))
   ;; No slots.
@@ -167,6 +398,8 @@
              (:include sha512)
              (:constructor %make-sha512/256-digest
               (&aux (regs (initial-sha512/256-regs))
+                    #+allegro (pair-lo (make-sha512-pair-lo (initial-sha512/256-regs)))
+                    #+allegro (pair-hi (make-sha512-pair-hi (initial-sha512/256-regs)))
                     (buffer (make-array 128 :element-type '(unsigned-byte 8)))))
              (:copier nil))
   ;; No slots.
@@ -183,6 +416,10 @@
       (setf (aref regs i) (ldb (byte 64 0) (aref +pristine-sha512-registers+ i)))))
   #-ccl
   (replace (sha512-regs state) +pristine-sha512-registers+)
+  #+allegro
+  (sha512-copy-pairs-from-regs (sha512-regs state)
+                               (sha512-pair-lo state)
+                               (sha512-pair-hi state))
   (setf (sha512-amount state) 0
         (sha512-buffer-index state) 0)
   state)
@@ -198,6 +435,10 @@
       (setf (aref regs i) (ldb (byte 64 0) (aref +pristine-sha384-registers+ i)))))
   #-ccl
   (replace (sha384-regs state) +pristine-sha384-registers+)
+  #+allegro
+  (sha512-copy-pairs-from-regs (sha384-regs state)
+                               (sha512-pair-lo state)
+                               (sha512-pair-hi state))
   (setf (sha384-amount state) 0
         (sha384-buffer-index state) 0)
   state)
@@ -210,6 +451,10 @@
       (setf (aref regs i) (ldb (byte 64 0) (aref +pristine-sha512/224-registers+ i)))))
   #-ccl
   (replace (sha512/224-regs state) +pristine-sha512/224-registers+)
+  #+allegro
+  (sha512-copy-pairs-from-regs (sha512/224-regs state)
+                               (sha512-pair-lo state)
+                               (sha512-pair-hi state))
   (setf (sha512/224-amount state) 0
         (sha512/224-buffer-index state) 0)
   state)
@@ -222,6 +467,10 @@
       (setf (aref regs i) (ldb (byte 64 0) (aref +pristine-sha512/256-registers+ i)))))
   #-ccl
   (replace (sha512/256-regs state) +pristine-sha512/256-registers+)
+  #+allegro
+  (sha512-copy-pairs-from-regs (sha512/256-regs state)
+                               (sha512-pair-lo state)
+                               (sha512-pair-hi state))
   (setf (sha512/256-amount state) 0
         (sha512/256-buffer-index state) 0)
   state)
@@ -237,6 +486,10 @@
                     (sha512 (%make-sha512-digest))))))
     (declare (type sha512 copy))
     (replace (sha512-regs copy) (sha512-regs state))
+    #+allegro
+    (progn
+      (replace (sha512-pair-lo copy) (sha512-pair-lo state))
+      (replace (sha512-pair-hi copy) (sha512-pair-hi state)))
     (replace (sha512-buffer copy) (sha512-buffer state))
     (setf (sha512-amount copy) (sha512-amount state)
           (sha512-buffer-index copy) (sha512-buffer-index state))
@@ -244,6 +497,19 @@
 
 (define-digest-updater sha512
   (flet ((compress (state sequence offset)
+           #+allegro
+           (when *allegro-native-sha2-p*
+             (allegro-native-sha512-transform (sha512-regs state) sequence offset)
+             (return-from compress (values)))
+           #+allegro
+           (let ((w-lo (sha512-schedule-lo state))
+                 (w-hi (sha512-schedule-hi state)))
+             (declare (type (simple-array (unsigned-byte 32) (80)) w-lo w-hi))
+             (fill-block-ub8-be/64-pairs w-lo w-hi sequence offset)
+             (update-sha512-block-pairs (sha512-pair-lo state)
+                                        (sha512-pair-hi state)
+                                        w-lo w-hi))
+           #-allegro
            (let ((block (sha512-block state)))
              (fill-block-ub8-be/64 block sequence offset)
              (update-sha512-block (sha512-regs state) block))))
@@ -253,56 +519,62 @@
 
 (define-digest-finalizer ((sha512 64) (sha384 48) (sha512/256 32))
   (let ((regs (sha512-regs state))
-        (block (sha512-block state))
         (buffer (sha512-buffer state))
         (buffer-index (sha512-buffer-index state))
         (total-length (* 8 (sha512-amount state))))
     (declare (type sha512-regs regs)
              (type (integer 0 127) buffer-index)
-             (type (simple-array (unsigned-byte 64) (80)) block)
              (type (simple-array (unsigned-byte 8) (128)) buffer))
     (setf (aref buffer buffer-index) #x80)
-    (when (> buffer-index 111)
-      (loop for index of-type (integer 0 128)
-         from (1+ buffer-index) below 128
-         do (setf (aref buffer index) #x00))
-      (fill-block-ub8-be/64 block buffer 0)
-      (update-sha512-block regs block)
-      (loop for index of-type (integer 0 16)
-         from 0 below 16
-         do (setf (aref block index) #x00000000)))
-    (when (<= buffer-index 111)
-      (loop for index of-type (integer 0 128)
-         from (1+ buffer-index) below 128
-         do (setf (aref buffer index) #x00))
-      ;; copy the data to BLOCK prematurely
-      (fill-block-ub8-be/64 block buffer 0))
-    ;; fill in the remaining block data
-    (setf (aref block 15) total-length)
-    (update-sha512-block regs block)
-    (finalize-registers state regs)))
-
-(defmethod produce-digest ((state sha512/224) &key digest (digest-start 0))
-  ;; 28 octets is not a multiple of the 8-octet register size, so the
-  ;; stock finalizer (which unpacks whole registers) cannot be used.
-  ;; Finalize exactly like SHA-512 into a scratch buffer, then take 28.
-  (let ((state-copy (copy-digest state)))
-    (let ((regs (sha512-regs state-copy))
-          (block (sha512-block state-copy))
-          (buffer (sha512-buffer state-copy))
-          (buffer-index (sha512-buffer-index state-copy))
-          (total-length (* 8 (sha512-amount state-copy))))
-      (declare (type sha512-regs regs)
-               (type (integer 0 127) buffer-index)
-               (type (simple-array (unsigned-byte 64) (80)) block)
-               (type (simple-array (unsigned-byte 8) (128)) buffer))
-      (setf (aref buffer buffer-index) #x80)
+    #+allegro
+    (if *allegro-native-sha2-p*
+        (progn
+          (when (> buffer-index 111)
+            (loop for index of-type (integer 0 128)
+               from (1+ buffer-index) below 128
+               do (setf (aref buffer index) #x00))
+            (allegro-native-sha512-transform regs buffer 0)
+            (fill buffer 0 :start 0 :end 128))
+          (when (<= buffer-index 111)
+            (loop for index of-type (integer 0 128)
+               from (1+ buffer-index) below 128
+               do (setf (aref buffer index) #x00)))
+          (fill buffer 0 :start 112 :end 120)
+          (setf (ub64ref/be buffer 120) total-length)
+          (allegro-native-sha512-transform regs buffer 0))
+        (let ((w-lo (sha512-schedule-lo state))
+              (w-hi (sha512-schedule-hi state))
+              (r-lo (sha512-pair-lo state))
+              (r-hi (sha512-pair-hi state)))
+          (declare (type (simple-array (unsigned-byte 32) (80)) w-lo w-hi)
+                   (type (simple-array (unsigned-byte 32) (8)) r-lo r-hi))
+          (when (> buffer-index 111)
+            (loop for index of-type (integer 0 128)
+               from (1+ buffer-index) below 128
+               do (setf (aref buffer index) #x00))
+            (fill-block-ub8-be/64-pairs w-lo w-hi buffer 0)
+            (update-sha512-block-pairs r-lo r-hi w-lo w-hi)
+            (dotimes (i 16)
+              (setf (aref w-lo i) 0
+                    (aref w-hi i) 0)))
+          (when (<= buffer-index 111)
+            (loop for index of-type (integer 0 128)
+               from (1+ buffer-index) below 128
+               do (setf (aref buffer index) #x00))
+            (fill-block-ub8-be/64-pairs w-lo w-hi buffer 0))
+          (setf (aref w-hi 15) (ldb (byte 32 32) total-length)
+                (aref w-lo 15) (logand #xffffffff total-length))
+          (update-sha512-block-pairs r-lo r-hi w-lo w-hi)
+          (sha512-copy-regs-from-pairs regs r-lo r-hi)))
+    #-allegro
+    (let ((block (sha512-block state)))
+      (declare (type (simple-array (unsigned-byte 64) (80)) block))
       (when (> buffer-index 111)
         (loop for index of-type (integer 0 128)
            from (1+ buffer-index) below 128
            do (setf (aref buffer index) #x00))
         (fill-block-ub8-be/64 block buffer 0)
-          (update-sha512-block regs block)
+        (update-sha512-block regs block)
         (loop for index of-type (integer 0 16)
            from 0 below 16
            do (setf (aref block index) #x00000000)))
@@ -312,7 +584,81 @@
            do (setf (aref buffer index) #x00))
         (fill-block-ub8-be/64 block buffer 0))
       (setf (aref block 15) total-length)
-      (update-sha512-block regs block)
+      (update-sha512-block regs block))
+    (finalize-registers state regs)))
+
+(defmethod produce-digest ((state sha512/224) &key digest (digest-start 0))
+  ;; 28 octets is not a multiple of the 8-octet register size, so the
+  ;; stock finalizer (which unpacks whole registers) cannot be used.
+  ;; Finalize exactly like SHA-512 into a scratch buffer, then take 28.
+  (let ((state-copy (copy-digest state)))
+    (let ((regs (sha512-regs state-copy))
+          (buffer (sha512-buffer state-copy))
+          (buffer-index (sha512-buffer-index state-copy))
+          (total-length (* 8 (sha512-amount state-copy))))
+      (declare (type sha512-regs regs)
+               (type (integer 0 127) buffer-index)
+               (type (simple-array (unsigned-byte 8) (128)) buffer))
+      (setf (aref buffer buffer-index) #x80)
+      #+allegro
+      (if *allegro-native-sha2-p*
+          (progn
+            (when (> buffer-index 111)
+              (loop for index of-type (integer 0 128)
+                 from (1+ buffer-index) below 128
+                 do (setf (aref buffer index) #x00))
+              (allegro-native-sha512-transform regs buffer 0)
+              (fill buffer 0 :start 0 :end 128))
+            (when (<= buffer-index 111)
+              (loop for index of-type (integer 0 128)
+                 from (1+ buffer-index) below 128
+                 do (setf (aref buffer index) #x00)))
+            (fill buffer 0 :start 112 :end 120)
+            (setf (ub64ref/be buffer 120) total-length)
+            (allegro-native-sha512-transform regs buffer 0))
+          (let ((w-lo (sha512-schedule-lo state-copy))
+                (w-hi (sha512-schedule-hi state-copy))
+                (r-lo (sha512-pair-lo state-copy))
+                (r-hi (sha512-pair-hi state-copy)))
+            (declare (type (simple-array (unsigned-byte 32) (80)) w-lo w-hi)
+                     (type (simple-array (unsigned-byte 32) (8)) r-lo r-hi))
+            (when (> buffer-index 111)
+              (loop for index of-type (integer 0 128)
+                 from (1+ buffer-index) below 128
+                 do (setf (aref buffer index) #x00))
+              (fill-block-ub8-be/64-pairs w-lo w-hi buffer 0)
+              (update-sha512-block-pairs r-lo r-hi w-lo w-hi)
+              (dotimes (i 16)
+                (setf (aref w-lo i) 0
+                      (aref w-hi i) 0)))
+            (when (<= buffer-index 111)
+              (loop for index of-type (integer 0 128)
+                 from (1+ buffer-index) below 128
+                 do (setf (aref buffer index) #x00))
+              (fill-block-ub8-be/64-pairs w-lo w-hi buffer 0))
+            (setf (aref w-hi 15) (ldb (byte 32 32) total-length)
+                  (aref w-lo 15) (logand #xffffffff total-length))
+            (update-sha512-block-pairs r-lo r-hi w-lo w-hi)
+            (sha512-copy-regs-from-pairs regs r-lo r-hi)))
+      #-allegro
+      (let ((block (sha512-block state-copy)))
+        (declare (type (simple-array (unsigned-byte 64) (80)) block))
+        (when (> buffer-index 111)
+          (loop for index of-type (integer 0 128)
+             from (1+ buffer-index) below 128
+             do (setf (aref buffer index) #x00))
+          (fill-block-ub8-be/64 block buffer 0)
+          (update-sha512-block regs block)
+          (loop for index of-type (integer 0 16)
+             from 0 below 16
+             do (setf (aref block index) #x00000000)))
+        (when (<= buffer-index 111)
+          (loop for index of-type (integer 0 128)
+             from (1+ buffer-index) below 128
+             do (setf (aref buffer index) #x00))
+          (fill-block-ub8-be/64 block buffer 0))
+        (setf (aref block 15) total-length)
+        (update-sha512-block regs block))
       (let ((target (or digest (make-array 28 :element-type '(unsigned-byte 8))))
             (ds (if digest digest-start 0)))
         (when digest

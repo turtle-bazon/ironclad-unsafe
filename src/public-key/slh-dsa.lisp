@@ -586,6 +586,18 @@ cached seeded prefix (no per-call prefix absorb or consing)."
                               (if (eq family :shake) 0 1)
                               (if (eq family :sha2-512) 1 0))
       (return-from slh-thash out))
+    #+allegro
+    (progn
+      (ecase family
+        (:shake
+         (slh-shake-seeded-hash ctx out n addr data))
+        (:sha2
+         (slh-sha256-seeded-hash ctx out n addr data))
+        (:sha2-512
+         (if (> (length data) n)
+             (slh-sha512-seeded-hash ctx out n addr data)
+             (slh-sha256-seeded-hash ctx out n addr data))))
+      (return-from slh-thash out))
     (cond ((eq family :shake)
            (let ((d (slh-ctx-work-shake ctx)))
              (slh-shake-reset ctx d)
@@ -622,6 +634,12 @@ sk_seed. SHA2 families: SHA-256 continuing from the cached prefix."
                                 (slh-ctx-pub-seed ctx) n
                                 (if (eq family :shake) 0 1)
                                 (if (eq family :sha2-512) 1 0)))
+      (return-from slh-prf-addr out))
+    #+allegro
+    (progn
+      (if (eq (slh-params-family *slh-params*) :shake)
+          (slh-shake-seeded-hash ctx out n addr (slh-ctx-sk-seed ctx))
+          (slh-sha256-seeded-hash ctx out n addr (slh-ctx-sk-seed ctx)))
       (return-from slh-prf-addr out))
     (if (eq (slh-params-family *slh-params*) :shake)
         (let ((d (slh-ctx-work-shake ctx)))
@@ -715,6 +733,8 @@ sk_seed. SHA2 families: SHA-256 continuing from the cached prefix."
   ;; lazily initialized so direct low-level use keeps working.
   (t256 nil) (t512 nil)
   (w256 nil) (w512 nil) (wshake nil)
+  (shake-buf nil)
+  (nettle256 nil) (nettle256-hdr nil)
   (out64 (make-array 64 :element-type '(unsigned-byte 8) :initial-element 0)
          :type (simple-array (unsigned-byte 8) (*)))
   (ctr4 (make-array 4 :element-type '(unsigned-byte 8) :initial-element 0)
@@ -735,10 +755,9 @@ COPY-DIGEST copied 200 bytes of state and 200 bytes of buffer to
 achieve the same thing, on every one of the thousands of hashes in an
 SLH-DSA operation."
   (declare (type sha3 d))
-  (let ((state (sha3-state d))
-        (buffer (sha3-buffer d))
+  (let ((buffer (sha3-buffer d))
         (n (slh-n)))
-    (fill state 0)
+    (sha3-reset-state d)
     (replace buffer (slh-ctx-pub-seed ctx) :end2 n)
     (setf (sha3-buffer-index d) n))
   d)
@@ -770,6 +789,311 @@ SLH-DSA operation."
   (or (slh-ctx-w512 ctx)
       (setf (slh-ctx-w512 ctx) (make-digest :sha512))))
 
+#+allegro
+(progn
+  ;; On Allegro CL the generic digest protocol is much slower than the
+  ;; compression functions themselves, and SLH-DSA hashes millions of
+  ;; short (address || data) messages per signature.  These helpers feed
+  ;; the already-seeded SHA-256/SHA-512/SHAKE256 states directly.
+  (defun slh-ctx-nettle-256-work (ctx)
+    "Return CTX's Nettle sha256_ctx work buffer, or NIL if unusable.
+The buffer is 108 bytes: state (32), block count (8), buffer index (4),
+block (64).  The template state is cached separately and restored on
+each call because Nettle's digest finalization mutates the context."
+    (declare (type slh-ctx ctx))
+    (let ((work (slh-ctx-nettle256 ctx)))
+      (unless work
+        (let* ((tmpl (slh-ctx-template-256 ctx))
+               (regs (sha256-regs tmpl))
+               (hdr (make-array 40 :element-type '(unsigned-byte 8)
+                                   :initial-element 0))
+               (new (make-array 108 :element-type '(unsigned-byte 8)
+                                    :initial-element 0)))
+          (loop for i from 0 below 8
+                for base = (* i 4)
+                for r of-type (unsigned-byte 32) = (aref regs i)
+                do (setf (aref hdr base) (ldb (byte 8 0) r)
+                         (aref hdr (+ base 1)) (ldb (byte 8 8) r)
+                         (aref hdr (+ base 2)) (ldb (byte 8 16) r)
+                         (aref hdr (+ base 3)) (ldb (byte 8 24) r)))
+          ;; The 64-byte public-seed prefix was one compressed block.
+          (setf (aref hdr 32) 1)
+          (when (and (zerop (logand (allegro-native-array-address new) 7))
+                     (zerop (logand (allegro-native-array-address hdr) 7)))
+            (replace new hdr)
+            (setf (slh-ctx-nettle256-hdr ctx) hdr
+                  (slh-ctx-nettle256 ctx) new
+                  work new))))
+      work))
+
+  (defun slh-sha256-seeded-hash (ctx out outlen addr data)
+    "Write OUTLEN bytes of SHA-256(seeded-prefix || ADDR || DATA) to OUT."
+    (declare (type slh-ctx ctx)
+             (type (simple-array (unsigned-byte 8) (*)) out addr data)
+             (type fixnum outlen)
+             (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+    (let* ((tmpl (slh-ctx-template-256 ctx))
+           (addrlen (length addr))
+           (datalen (length data))
+           (short-len (+ addrlen datalen))
+           (nett (when (and *allegro-native-sha2-p*
+                            *allegro-native-nettle-sha256-p*
+                            (<= short-len 55))
+                   (slh-ctx-nettle-256-work ctx))))
+      (declare (type fixnum addrlen datalen short-len)
+               (type (or null (simple-array (unsigned-byte 8) (108))) nett))
+      (when nett
+        ;; The Nettle context already contains the compressed 64-byte
+        ;; prefix block (state and block count); only the 44-byte header
+        ;; has to be restored, then the short suffix goes in the buffer
+        ;; and Nettle pads and digests it in one call.
+        (let ((hdr (slh-ctx-nettle256-hdr ctx)))
+          (declare (type (simple-array (unsigned-byte 8) (40)) hdr))
+          (replace nett hdr :end2 40))
+        (setf (aref nett 40) short-len
+              (aref nett 41) 0
+              (aref nett 42) 0
+              (aref nett 43) 0)
+        (replace nett addr :start1 44 :end1 (+ 44 addrlen))
+        (replace nett data :start1 (+ 44 addrlen)
+                             :end1 (+ 44 addrlen datalen))
+        (allegro-native-nettle-sha256-digest nett outlen out)
+        (return-from slh-sha256-seeded-hash out))
+    (let* ((dst (slh-ctx-work-256 ctx))
+           (regs (sha256-regs dst))
+           (tmpl-regs (sha256-regs tmpl))
+           (block (sha256-block dst))
+           (buf (sha256-buffer dst))
+           (scratch (slh-ctx-out64 ctx))
+           (addrlen (length addr))
+           (datalen (length data))
+           (total (+ 64 addrlen datalen))
+           (pos 0)
+           (start 0))
+      (declare (type sha256 tmpl dst)
+               (type sha256-regs regs tmpl-regs)
+               (type (simple-array (unsigned-byte 32) (64)) block)
+               (type (simple-array (unsigned-byte 8) (64)) buf)
+               (type fixnum addrlen datalen total pos start))
+      (dotimes (i 8)
+        (setf (aref regs i) (aref tmpl-regs i)))
+      (replace buf addr :end2 addrlen)
+      (setf pos addrlen)
+      (loop while (< start datalen)
+            for take of-type fixnum = (min (- 64 pos) (- datalen start))
+            do (replace buf data :start1 pos :end1 (+ pos take)
+                        :start2 start :end2 (+ start take))
+               (incf pos take)
+               (incf start take)
+               (when (= pos 64)
+                 (if *allegro-native-sha2-p*
+                     (allegro-native-sha256-transform regs buf 0)
+                     (progn
+                       (fill-block-ub8-be block buf 0)
+                       (sha256-compress-word-block regs block)))
+                 (setf pos 0)))
+      (setf (aref buf pos) #x80)
+      (incf pos)
+      (when (> pos 56)
+        (loop for i of-type fixnum from pos below 64
+              do (setf (aref buf i) 0))
+        (if *allegro-native-sha2-p*
+            (allegro-native-sha256-transform regs buf 0)
+            (progn
+              (fill-block-ub8-be block buf 0)
+              (sha256-compress-word-block regs block)))
+        (setf pos 0))
+      (loop for i of-type fixnum from pos below 56
+            do (setf (aref buf i) 0))
+      (let ((bits (* 8 total)))
+        (declare (type fixnum bits))
+        (loop for i of-type fixnum from 0 below 8
+              for shift of-type fixnum from 56 by -8
+              do (setf (aref buf (+ 56 i)) (ldb (byte 8 shift) bits))))
+      (if *allegro-native-sha2-p*
+          (allegro-native-sha256-transform regs buf 0)
+          (progn
+            (fill-block-ub8-be block buf 0)
+            (sha256-compress-word-block regs block)))
+      (sha256-regs-digest regs scratch 0)
+      (replace out scratch :end2 outlen)
+      out)))
+
+  (defun slh-sha512-seeded-hash (ctx out outlen addr data)
+    "Write OUTLEN bytes of SHA-512(seeded-prefix || ADDR || DATA) to OUT."
+    (declare (type slh-ctx ctx)
+             (type (simple-array (unsigned-byte 8) (*)) out addr data)
+             (type fixnum outlen)
+             (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+    (let* ((tmpl (slh-ctx-template-512 ctx))
+           (dst (slh-ctx-work-512 ctx))
+           (buf (sha512-buffer dst))
+           (scratch (slh-ctx-out64 ctx))
+           (addrlen (length addr))
+           (datalen (length data))
+           (total (+ 128 addrlen datalen)))
+      (declare (type sha512 tmpl dst)
+               (type (simple-array (unsigned-byte 8) (128)) buf)
+               (type fixnum addrlen datalen total))
+      (if *allegro-native-sha2-p*
+          (let ((regs (sha512-regs dst))
+                (tmpl-regs (sha512-regs tmpl))
+                (pos 0)
+                (start 0))
+            (declare (type sha512-regs regs tmpl-regs)
+                     (type fixnum pos start))
+            (replace regs tmpl-regs)
+            (replace buf addr :end2 addrlen)
+            (setf pos addrlen)
+            (loop while (< start datalen)
+                  for take of-type fixnum = (min (- 128 pos) (- datalen start))
+                  do (replace buf data :start1 pos :end1 (+ pos take)
+                                           :start2 start :end2 (+ start take))
+                     (incf pos take)
+                     (incf start take)
+                     (when (= pos 128)
+                       (allegro-native-sha512-transform regs buf 0)
+                       (setf pos 0)))
+            (setf (aref buf pos) #x80)
+            (incf pos)
+            (when (> pos 112)
+              (loop for i of-type fixnum from pos below 128
+                    do (setf (aref buf i) 0))
+              (allegro-native-sha512-transform regs buf 0)
+              (fill buf 0 :start 0 :end 128)
+              (setf pos 0))
+            (loop for i of-type fixnum from pos below 120
+                  do (setf (aref buf i) 0))
+            (let ((bits (* 8 total)))
+              (declare (type fixnum bits))
+              (loop for i of-type fixnum from 0 below 8
+                    for shift of-type fixnum from 56 by -8
+                    do (setf (aref buf (+ 120 i)) (ldb (byte 8 shift) bits))))
+            (allegro-native-sha512-transform regs buf 0)
+            (sha512-regs-digest regs scratch 0))
+          (let ((r-lo (sha512-pair-lo dst))
+                (r-hi (sha512-pair-hi dst))
+                (tmpl-lo (sha512-pair-lo tmpl))
+                (tmpl-hi (sha512-pair-hi tmpl))
+                (w-lo (sha512-schedule-lo dst))
+                (w-hi (sha512-schedule-hi dst))
+                (pos 0)
+                (start 0))
+            (declare (type (simple-array (unsigned-byte 32) (8))
+                           r-lo r-hi tmpl-lo tmpl-hi)
+                     (type (simple-array (unsigned-byte 32) (80)) w-lo w-hi)
+                     (type fixnum pos start))
+            (replace r-lo tmpl-lo)
+            (replace r-hi tmpl-hi)
+            (replace buf addr :end2 addrlen)
+            (setf pos addrlen)
+            (loop while (< start datalen)
+                  for take of-type fixnum = (min (- 128 pos) (- datalen start))
+                  do (replace buf data :start1 pos :end1 (+ pos take)
+                                           :start2 start :end2 (+ start take))
+                     (incf pos take)
+                     (incf start take)
+                     (when (= pos 128)
+                       (fill-block-ub8-be/64-pairs w-lo w-hi buf 0)
+                       (update-sha512-block-pairs r-lo r-hi w-lo w-hi)
+                       (setf pos 0)))
+            (setf (aref buf pos) #x80)
+            (incf pos)
+            (when (> pos 112)
+              (loop for i of-type fixnum from pos below 128
+                    do (setf (aref buf i) 0))
+              (fill-block-ub8-be/64-pairs w-lo w-hi buf 0)
+              (update-sha512-block-pairs r-lo r-hi w-lo w-hi)
+              (setf pos 0))
+            (loop for i of-type fixnum from pos below 112
+                  do (setf (aref buf i) 0))
+            (loop for i of-type fixnum from 112 below 120
+                  do (setf (aref buf i) 0))
+            (let ((bits (* 8 total)))
+              (declare (type fixnum bits))
+              (loop for i of-type fixnum from 0 below 8
+                    for shift of-type fixnum from 56 by -8
+                    do (setf (aref buf (+ 120 i)) (ldb (byte 8 shift) bits))))
+            (fill-block-ub8-be/64-pairs w-lo w-hi buf 0)
+            (update-sha512-block-pairs r-lo r-hi w-lo w-hi)
+            (sha512-write-digest-pairs r-lo r-hi scratch 0 8)))
+      (replace out scratch :end2 outlen)
+      out))
+
+  #+allegro
+  (defun slh-shake-work-buffer (ctx)
+    "Return CTX's reusable Nettle sha3_256 context, with PUB-SEED
+preloaded in its block.  That seed prefix is re-read on every call
+because it lies before the block index and SHAKE256 padding never
+touches it."
+    (or (slh-ctx-shake-buf ctx)
+        (let ((work (make-array 340 :element-type '(unsigned-byte 8)
+                                    :initial-element 0))
+              (n (slh-n)))
+          (replace work (slh-ctx-pub-seed ctx) :start1 204 :end1 (+ 204 n))
+          (setf (slh-ctx-shake-buf ctx) work))))
+
+  (defun slh-shake-seeded-hash (ctx out outlen addr data)
+    "Write OUTLEN bytes of SHAKE256(pub_seed || ADDR || DATA) to OUT."
+    (declare (type slh-ctx ctx)
+             (type (simple-array (unsigned-byte 8) (*)) out addr data)
+             (type fixnum outlen)
+             (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+    (let* ((d (slh-ctx-work-shake ctx))
+           (n (slh-n))
+           (addrlen (length addr))
+           (datalen (length data))
+           (rate-bytes 136)
+           (end (+ n addrlen datalen))
+           (scratch (slh-ctx-out64 ctx)))
+      (declare (type sha3 d)
+               (type fixnum n addrlen datalen end))
+      (when (and *allegro-native-shake256-p* *allegro-native-keccak-p*
+                 (<= end rate-bytes))
+        ;; Single native call for a short message; two native calls when
+        ;; the message fills the rate exactly and needs a separate pad
+        ;; block.
+        (let ((work (slh-shake-work-buffer ctx)))
+          (declare (type (simple-array (unsigned-byte 8) (*)) work))
+          (if (< end rate-bytes)
+              (progn
+                (setf (aref work 200) end)
+                (replace work addr :start1 (+ 204 n)
+                                  :end1 (+ 204 n addrlen))
+                (replace work data :start1 (+ 204 n addrlen)
+                                  :end1 (+ 204 n addrlen datalen))
+                (allegro-native-shake256-finalize work out outlen))
+              (progn
+                (replace work (slh-ctx-pub-seed ctx) :end2 n)
+                (replace work addr :start1 n
+                                  :end1 (+ n addrlen))
+                (replace work data :start1 (+ n addrlen)
+                                  :end1 end)
+                (setf (aref work 200) 0)
+                (allegro-native-shake256-finalize-full work out outlen)
+                ;; Restore the cached seed prefix for subsequent short calls.
+                (replace work (slh-ctx-pub-seed ctx)
+                         :start1 204 :end1 (+ 204 n))))
+          (return-from slh-shake-seeded-hash out)))
+      (if (< end rate-bytes)
+          (let ((buf (sha3-buffer d))
+                (pos (+ n addrlen)))
+            (declare (type (simple-array (unsigned-byte 8) (200)) buf)
+                     (type fixnum pos))
+            (sha3-reset-state d)
+            (replace buf (slh-ctx-pub-seed ctx) :end2 n)
+            (replace buf addr :start1 n :end1 (+ n addrlen))
+            (replace buf data :start1 (+ n addrlen) :end2 (+ n addrlen datalen))
+            (setf (sha3-buffer-index d) end)
+            (sha3-finalize d scratch 0))
+          (progn
+            (slh-shake-reset ctx d)
+            (sha3-update d addr 0 addrlen)
+            (sha3-update d data 0 datalen)
+            (sha3-finalize d scratch 0)))
+      (replace out scratch :end2 outlen)
+      out)))
+
 (defun slh-sha256-reset (ctx d)
   "Reset D to the seeded SHA-256 template state.  The template has just
 compressed its 64-byte prefix block, so its buffer is empty and only the
@@ -786,6 +1110,10 @@ register state and message length have to be copied."
   (declare (type sha512 d))
   (let ((tmpl (slh-ctx-template-512 ctx)))
     (replace (sha512-regs d) (sha512-regs tmpl))
+    #+allegro
+    (progn
+      (replace (sha512-pair-lo d) (sha512-pair-lo tmpl))
+      (replace (sha512-pair-hi d) (sha512-pair-hi tmpl)))
     (setf (mdx-amount d) (mdx-amount tmpl)
           (mdx-buffer-index d) 0))
   d)

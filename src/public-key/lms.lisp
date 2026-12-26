@@ -77,6 +77,15 @@
 This runs once per chain step, millions of times per key generation, so
 it uses the concrete state and the finalizer directly; PRODUCE-DIGEST
 would allocate a second state just to finalize a copy."
+  #+allegro
+  (when (and *allegro-native-sha2-p*
+             (null (rest parts))
+             (typep (first parts) '(simple-array (unsigned-byte 8) (*))))
+    (let ((in (first parts))
+          (out (lms-bytes 32)))
+      (declare (type (simple-array (unsigned-byte 8) (*)) in))
+      (allegro-native-sha256-digest in 0 (length in) out 0)
+      (return-from lms-sha256 out)))
   (let ((d (%make-sha256-digest))
         (out (lms-bytes 32)))
     (dolist (p parts)

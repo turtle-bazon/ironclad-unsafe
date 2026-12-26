@@ -372,6 +372,102 @@ ir_bike_words_to_bytes(uint8_t *out, const uint64_t *words, int nbytes)
   (if (= (logand a #xFFFFFFFFFFFFFFFF) (logand b #xFFFFFFFFFFFFFFFF))
       #xFFFFFFFFFFFFFFFF 0))
 
+#+allegro
+(progn
+  ;; On Allegro CL Express, 64-bit words are outside the fixnum range, so
+  ;; the portable bignum carryless multiply is about 25x slower than
+  ;; 8-bit fixnum table lookups.  The table is built once when this file
+  ;; is loaded; no external dependency is involved.
+  (declaim (type (simple-array (unsigned-byte 16) (65536))
+                 *bike-clmul8-table*))
+  (defparameter *bike-clmul8-table*
+    (let ((table (make-array 65536 :element-type '(unsigned-byte 16)
+                                 :initial-element 0)))
+      (declare (type (simple-array (unsigned-byte 16) (65536)) table))
+      (dotimes (a 256)
+        (dotimes (b 256)
+          (let ((aa a) (bb b) (r 0))
+            (declare (type (unsigned-byte 8) aa bb)
+                     (type (unsigned-byte 16) r))
+            (dotimes (i 8)
+              (when (logbitp i aa)
+                (setf r (logxor r (ash bb i)))))
+            (setf (aref table (+ (ash a 8) b)) r))))
+      table))
+
+  (declaim (inline bike-clmul16))
+  (defun bike-clmul16 (al ah bl bh table)
+    (declare (type (unsigned-byte 8) al ah bl bh)
+             (type (simple-array (unsigned-byte 16) (65536)) table)
+             (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+    (logxor (aref table (+ (ash al 8) bl))
+            (ash (logxor (aref table (+ (ash al 8) bh))
+                         (aref table (+ (ash ah 8) bl))) 8)
+            (ash (aref table (+ (ash ah 8) bh)) 16)))
+
+  (defun bike-mul-base-allegro (a b)
+    "Fixnum-only carryless 64x64 product for Allegro CL."
+    (declare (type (unsigned-byte 64) a b)
+             (optimize (speed 3) (safety 0) (space 0) (debug 0)))
+    (let* ((al (logand a #xFFFFFFFF))
+           (ah (ash a -32))
+           (bl (logand b #xFFFFFFFF))
+           (bh (ash b -32))
+           (a0l (logand al #xFF))
+           (a0h (logand (ash al -8) #xFF))
+           (a1l (logand (ash al -16) #xFF))
+           (a1h (logand (ash al -24) #xFF))
+           (a2l (logand ah #xFF))
+           (a2h (logand (ash ah -8) #xFF))
+           (a3l (logand (ash ah -16) #xFF))
+           (a3h (logand (ash ah -24) #xFF))
+           (b0l (logand bl #xFF))
+           (b0h (logand (ash bl -8) #xFF))
+           (b1l (logand (ash bl -16) #xFF))
+           (b1h (logand (ash bl -24) #xFF))
+           (b2l (logand bh #xFF))
+           (b2h (logand (ash bh -8) #xFF))
+           (b3l (logand (ash bh -16) #xFF))
+           (b3h (logand (ash bh -24) #xFF))
+           (table *bike-clmul8-table*))
+      (declare (type (unsigned-byte 32) al ah bl bh)
+               (type (unsigned-byte 8) a0l a0h a1l a1h a2l a2h a3l a3h
+                                        b0l b0h b1l b1h b2l b2h b3l b3h)
+               (type (simple-array (unsigned-byte 16) (65536)) table))
+      (let* ((p00 (bike-clmul16 a0l a0h b0l b0h table))
+             (p01 (bike-clmul16 a0l a0h b1l b1h table))
+             (p02 (bike-clmul16 a0l a0h b2l b2h table))
+             (p03 (bike-clmul16 a0l a0h b3l b3h table))
+             (p10 (bike-clmul16 a1l a1h b0l b0h table))
+             (p11 (bike-clmul16 a1l a1h b1l b1h table))
+             (p12 (bike-clmul16 a1l a1h b2l b2h table))
+             (p13 (bike-clmul16 a1l a1h b3l b3h table))
+             (p20 (bike-clmul16 a2l a2h b0l b0h table))
+             (p21 (bike-clmul16 a2l a2h b1l b1h table))
+             (p22 (bike-clmul16 a2l a2h b2l b2h table))
+             (p23 (bike-clmul16 a2l a2h b3l b3h table))
+             (p30 (bike-clmul16 a3l a3h b0l b0h table))
+             (p31 (bike-clmul16 a3l a3h b1l b1h table))
+             (p32 (bike-clmul16 a3l a3h b2l b2h table))
+             (p33 (bike-clmul16 a3l a3h b3l b3h table)))
+        (declare (type (unsigned-byte 32) p00 p01 p02 p03 p10 p11 p12 p13
+                                         p20 p21 p22 p23 p30 p31 p32 p33))
+        (let* ((s01 (logxor (logand p01 #xFFFF) (logand p10 #xFFFF)))
+               (r0 (logxor p00 (ash s01 16)))
+               (l3 (logxor (logand p03 #xFFFF) (logand p12 #xFFFF)
+                           (logand p21 #xFFFF) (logand p30 #xFFFF)))
+               (h3 (logxor (ash p03 -16) (ash p12 -16)
+                           (ash p21 -16) (ash p30 -16)))
+               (r1 (logxor (ash p01 -16) (ash p10 -16)
+                           p02 p11 p20 (ash l3 16)))
+               (l5 (logxor (logand p23 #xFFFF) (logand p32 #xFFFF)))
+               (h5 (logxor (ash p23 -16) (ash p32 -16)))
+               (r2 (logxor h3 p13 p22 p31 (ash l5 16)))
+               (r3 (logxor h5 p33)))
+          (declare (type (unsigned-byte 32) s01 r0 l3 h3 r1 l5 h5 r2 r3))
+          (values (logior r0 (ash r1 32))
+                  (logior r2 (ash r3 32))))))))
+
 
 ;;;
 ;;; GF(2)[x] mod (x^r - 1): 64x64 base multiply and Karatsuba product.
@@ -430,6 +526,9 @@ independent of the operands."
       (clmul64 a b)
       (bike-mul-base a b))
   #-(and sbcl x86-64 ironclad-unsafe-assembly)
+  #+allegro
+  (bike-mul-base-allegro a b)
+  #-allegro
   (bike-mul-base a b))
 
 ;;; The Karatsuba recursion addresses its operands by offset into the
@@ -820,25 +919,24 @@ independent of the operands."
            (optimize (speed 3) (safety 0) (space 0) (debug 0)))
   (let ((rq (bike-r-qwords)))
     (declare (type fixnum rq))
-    (dotimes (i (* 3 rq))
-      (setf (aref out i) (aref inn i)))
+    (replace out inn :end1 (* 3 rq) :end2 (* 3 rq))
     (let ((half-log 1))
       (declare (type fixnum half-log))
       (loop while (< half-log (ash rq -1))
             do (setf half-log (ash half-log 1)))
       (loop for idx of-type fixnum = half-log then (ash idx -1)
             while (>= idx 1)
-            do (let ((mask (if (>= qw-num idx) #xFFFFFFFFFFFFFFFF 0)))
-                 (declare (type (unsigned-byte 64) mask))
-                 (setf qw-num (- qw-num (logand idx mask)))
-                 (dotimes (i (+ rq idx))
-                   (let ((a (aref out i))
-                         (b (aref out (+ i idx))))
-                     ;; select B where MASK is all ones, else A; written
-                     ;; this way the step stays unboxed 64-bit arithmetic
-                     ;; with no LOGNOT.
-                     (setf (aref out i)
-                           (logxor a (logand (logxor a b) mask))))))))
+            do (when (>= qw-num idx)
+                 ;; With the mask all ones the update leaves OUT with
+                 ;; (aref out i) := (aref out (+ i idx)) for the first
+                 ;; RQ+IDX words.  Copying directly avoids boxed 64-bit
+                 ;; mask/XOR arithmetic through AREF on every word.
+                 (decf qw-num idx)
+                 (replace out out
+                          :start1 0
+                          :end1 (+ rq idx)
+                          :start2 idx
+                          :end2 (+ rq (* 2 idx))))))
     (values)))
 
 (defun bike-rotr-small (out inn bits)

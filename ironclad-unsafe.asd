@@ -97,6 +97,7 @@
                                                          (:file "ed25519-comb")
                                                          (:file "cpu-features")))))
                              (:file "common")
+                             (:file "allegro-native")
                              (:module "ciphers"
                               :serial t
                               :components ((:file "cipher")

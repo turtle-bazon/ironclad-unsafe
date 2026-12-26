@@ -77,11 +77,17 @@ because it is fresh here."
   #+(and ecl (not ecl-bytecmp))
   (sha256-native-octets octets)
   #-(and ecl (not ecl-bytecmp))
-  (let ((d (%make-sha256-digest))
-        (out (xmss-bytes 32)))
-    (update-digest d octets)
-    (finalize-sha256-state d out 0)
-    out))
+  (progn
+    #+allegro
+    (when *allegro-native-sha2-p*
+      (let ((out (xmss-bytes 32)))
+        (allegro-native-sha256-digest octets 0 (length octets) out 0)
+        (return-from xmss-sha256-octets out)))
+    (let ((d (%make-sha256-digest))
+          (out (xmss-bytes 32)))
+      (update-digest d octets)
+      (finalize-sha256-state d out 0)
+      out)))
 
 ;; Address helpers.
 (defun xmss-alloc-addr () (make-array 8 :element-type 'integer :initial-element 0))
